@@ -9,7 +9,7 @@
 | 目标平台 | RK3568，Linux 4.19.232，Buildroot，Qt 5.15.2 |
 | 文档版本 | v0.1 |
 | 日期 | 2026-12-15 |
-| 关联文档 | `ECL-Gateway-开发指南.md`、`ECL-Gateway-从零到完成实施步骤.md` |
+| 关联文档 | `can-transport-protocol.md`、`ECL-Gateway-开发指南.md`、`ECL-Gateway-从零到完成实施步骤.md` |
 
 > 使用方式：先阅读本任务书确定边界和验收标准，再按《ECL-Gateway 开发指南》做设计和实现，按《从零到完成实施步骤》逐阶段执行。项目范围发生变化时，先改任务书，再改代码和测试，避免范围失控。
 
@@ -291,6 +291,7 @@ RK3568 Ethernet ─────────────────────�
 - 支持超时、重试、从站异常、断线重连；
 - 在 PC 侧 USB-RS485 模拟器上验证；
 - 若现有方向驱动不可用，补充最小 platform/misc 驱动；若现有驱动可用，优先复用并记录验证结果。
+- **2026-12-17 已确认**：现有 `/dev/rs485_ctl` 驱动是手动 GPIO 方向开关（ioctl 0/1），probe 默认置为发送（GPIO0_C6 高），没有与 tty TX 完成事件联动；应用层复用该驱动时必须负责方向切换与发送完成后的回切。同日已用 `rs485_test` 工具完成 RX/TX 双向验证；上位机 VOFA+ 切换 RawData 后显示正常，RS485 bring-up 到此收尾。
 
 ### FR-4 网关守护进程
 
@@ -494,12 +495,12 @@ EC-ECL USB 服务和 Modbus RTU 可以并行推进，但如果时间不够，优
 
 ---
 
-## 14. 待确认事项
+## 14. 待确认/已确认事项
 
-1. CAN 默认波特率是否使用 500 kbit/s？PC USB-CAN 分析仪是否支持该速率和时间戳？
-2. CAN 多帧协议是否采用开发指南中的 `0x600 + (node<<4) + (session<<1) + dir` 的 16 节点、8 会话 ID 规划，还是改用其他 ID 规划？
-3. EC-ECL 最大帧是否需要全部支持 8211 字节，还是实际数据最大包更小？
-4. 现有 `rk_485_ctl` 驱动是否已经实现方向控制？是否需要新增驱动？
+1. **已确认**：CAN 使用 500 kbit/s，实际测试通过（实际 bitrate 约 498322，误差 0.3%）；PC USB-CAN 分析仪可用。
+2. **已确认**：ECL-CAN v0.1 已冻结，采用 `0x600 + (node<<4) + (session<<1) + dir` 的 16 节点、8 会话、双向 ID 规划；详见 [`can-transport-protocol.md`](can-transport-protocol.md)。
+3. **已确认**：ECL-CAN v0.1 支持 16384 字节消息，覆盖 EC-ECL 最大 8211 字节帧。
+4. **已确认**：现有 `rk_485_ctl` 是手动 GPIO 方向驱动；`rs485_test` 已完成 RX/TX 双向验证，bring-up 已收尾，正式 Modbus RTU/TCP 仍在阶段 7 集成。
 5. 网关对外优先提供 Modbus TCP 还是自定义 TCP/JSON？Modbus 寄存器映射表待定；
 6. HMI 是否由 QLauncher 启动，还是由独立 init 服务启动？
 7. 独立镜像还是同一镜像切换服务？是否保留原 EC-ECL 应用？

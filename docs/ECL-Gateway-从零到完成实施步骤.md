@@ -5,7 +5,7 @@
 | 项目 | ECL-Gateway —— EC-ECL 工业仪表多协议边缘网关 |
 | 版本 | v0.1 |
 | 日期 | 2026-12-15 |
-| 配套文档 | `ECL-Gateway-任务书.md`、`ECL-Gateway-开发指南.md` |
+| 配套文档 | `can-transport-protocol.md`、`ECL-Gateway-任务书.md`、`ECL-Gateway-开发指南.md` |
 | 目标 | 用 8 周左右从零完成一个可编译、可演示、可测试、可写进简历的独立项目 |
 
 > 使用方式：**按阶段顺序做，每一步做完就执行验证并 `git commit`。** 不要跳过验证开始下一步。卡在某一步超过 2 天，先按本指南的“回退/裁剪”处理，不要把整个项目拖进死胡同。
@@ -301,7 +301,9 @@ grep -RIn "topeet,rs485_ctl\|rs485_ctl" ~/Linux/EC_ECL/rk356x_linux/kernel 2>/de
 
 ### 3.1 固定协议版本
 
-根据开发指南第 4 节，把协议写到 `docs/can-transport-protocol.md`：
+**产物（2026-12-17 已完成）**：[`docs/can-transport-protocol.md`](can-transport-protocol.md)（ECL-CAN v0.1 冻结版）。
+
+协议已固定为：
 
 - CAN 经典帧、11 位 ID；
 - ID：`0x600 + (node << 4) + (session << 1) + dir`；
@@ -310,7 +312,10 @@ grep -RIn "topeet,rs485_ctl\|rs485_ctl" ~/Linux/EC_ECL/rk356x_linux/kernel 2>/de
 - 控制帧 CTS `0x81`、ACK `0x82`、NACK `0x83`、ABORT `0x84`；
 - 最大 payload 16384；
 - 默认 window 4、timeout 100 ms、max retries 3；
-- 流控、重传、seq 回绕、错误码。
+- 单帧消息只发 FIRST，接收方直接回 ACK（`next_seq_expected=1`），不使用 CTS/CONT；
+- NACK.byte1 = `next_seq_expected`；
+- 默认最多 3 次重传（首次发送 + 最多 3 次重传，共最多 4 次尝试）；
+- 流控、重传、seq 回绕、错误码；完整规则以协议文档为准。
 
 **先固定这一版，驱动和模拟器都按它写。** 以后要改，必须同时改协议文档、内核模块、PC 模拟器和测试。
 
@@ -597,7 +602,7 @@ node 发 FIRST
 
 - 用逻辑分析仪/示波器或串口测试确认 GPIO0_C6 方向；
 - 查现有 `rk_485_ctl` 驱动是否在控制方向；
-- 如果现有驱动已满足，直接使用并记录“已复用”，**不要重复写驱动**；
+- **已确认（2026-12-17）**：当前板端存在 `/dev/rs485_ctl` 手动方向驱动，probe 默认置为发送，没有 tty 自动方向联动；先按“复用现有驱动、应用层管理方向”的方案做；同日已用 `rs485_test` 工具完成 RX/TX 双向验证，VOFA+ 在 RawData 模式下可正常显示板端原始 ASCII；RS485 bring-up 到此收尾，正式 Modbus RTU/TCP 仍在后续阶段集成；
 - 如果现有驱动缺失/方向不对，按开发指南 6.3 做最小驱动；
   - 时间盒：最多 2 天；
   - 绝不能为了写驱动把硬件改成自收发；

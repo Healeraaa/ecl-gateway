@@ -6,7 +6,7 @@
 | 版本 | v0.1 |
 | 日期 | 2026-12-15 |
 | 目标平台 | RK3568，Linux 4.19.232，Buildroot，Qt 5.15.2 |
-| 关联文档 | `ECL-Gateway-任务书.md`、`ECL-Gateway-从零到完成实施步骤.md` |
+| 关联文档 | `can-transport-protocol.md`、`ECL-Gateway-任务书.md`、`ECL-Gateway-从零到完成实施步骤.md` |
 
 > 说明：本指南是设计与实现基线，不是最终代码。执行顺序见《从零到完成实施步骤》。所有内核 API 以板子实际使用的 **Linux 4.19.232 源码**为准；协议、任务书和 PC 模拟器必须保持一致。项目不修改 STM32 USB 固件，不向原 EC-ECL 工程追加代码。
 
@@ -236,6 +236,8 @@ MVP 可以先让 HMI 定时轮询 `get_nodes/get_stats`，不必实现复杂订�
 
 ## 4. 自定义 CAN 多帧传输协议（ECL-CAN v0.1）
 
+> 协议 v0.1 已于 2026-12-17 冻结，完整规范见 [`can-transport-protocol.md`](can-transport-protocol.md)；本节为设计和实现摘要，若两者有冲突，以协议文档为准。
+
 ### 4.1 设计意图
 
 - 在经典 CAN（8 字节/帧）上传输完整 EC-ECL 帧；
@@ -307,6 +309,8 @@ can_id = 0x600 + (node << 4) + (session << 1) + dir
 total_frames = 1 + ceil((total_len - 4) / 6)
 ```
 
+> 当 `total_len <= 4` 时 `total_frames = 1`；单帧消息只发送 FIRST，不发送 CONT。
+
 例如：
 
 | 长度 | CONT 帧数 | 总帧数 |
@@ -330,12 +334,13 @@ total_frames = 1 + ceil((total_len - 4) / 6)
 |---|---|---|---|---|
 | `0x81` | CTS（允许发送） | next_seq（通常为 1） | window | status |
 | `0x82` | ACK（累计确认） | next_seq_expected | window | status |
-| `0x83` | NACK（否定确认） | 出错的 seq | window | error |
+| `0x83` | NACK（否定确认） | 期望的下一个 seq（next_seq_expected） | window | error |
 | `0x84` | ABORT（中止） | 0 | 0 | reason |
 
 - byte 4～7 保留为 0；
 - `window` 为 1～8，默认 4；
-- `status` 在 CTS/ACK 中通常为 0；
+- `status` 在 CTS/ACK 中必须为 0（v0.1）；错误通过 NACK/ABORT 表达；
+- 单帧消息（`total_frames=1`）不使用 CTS，接收方直接回 ACK，`next_seq_expected=1`；ACK 的 `window` 仍填当前接收方窗口；
 - 错误码建议：
 
 | error | 含义 |
@@ -361,6 +366,8 @@ total_frames = 1 + ceil((total_len - 4) / 6)
 7. 超时或收到 NACK 时，发送方从上次 ACK 的下一帧重传，重试次数达到上限后失败；
 8. 无法接收时，接收方发送 NACK/ABORT。
 
+> 单帧消息（`total_len <= 4`）跳过 CTS 和 CONT：接收方校验 FIRST 后直接发送 ACK（`next_seq_expected=1`），发送方收到该 ACK 即完成。
+
 默认参数建议：
 
 | 参数 | 默认值 | 说明 |
@@ -368,7 +375,7 @@ total_frames = 1 + ceil((total_len - 4) / 6)
 | window | 4 | 可配置 1～8；window=1 等价于逐帧等待 |
 | CTS timeout | 100 ms | 等待接收方 CTS |
 | ACK timeout | 100 ms | 等待一个窗口的 ACK |
-| max retries | 3 | 超过后返回错误或 ABORT |
+| max retries | 3 | 最多 3 次重传（首次发送 + 最多 3 次重传，共最多 4 次尝试） |
 | 接收重组超时 | 500 ms | 未收到下一帧时丢弃未完成消息 |
 | 最大消息长度 | 16384 | 覆盖 EC-ECL 最大帧 8211 |
 
@@ -397,6 +404,8 @@ IDLE
   → 重试（从 last_ack_seq+1 或 FIRST 开始）
   → 超过 max_retries → ERROR / ABORT
 ```
+
+> 单帧消息例外：发送 FIRST 后直接等待 ACK（`next_seq_expected=1`），不等待 CTS，不发送 CONT。
 
 **接收方：**
 
@@ -722,6 +731,40 @@ ls -l /dev | grep -i 485
 - 如果现有驱动缺失或时序有问题，再考虑补充最小 platform/misc 驱动；
 - ECL-Gateway 的“自研驱动”核心是 CAN 多帧内核模块；RS485 驱动是条件项，不是必须从零写。
 
+#### 6.2.1 已确认的现有驱动行为（2026-12-17 实测）
+
+实际内核源码：`drivers/misc/485_ctrl/rs485_ctl.c`；平台驱动名 `rs485-ctl-gpio`；设备节点 `/dev/rs485_ctl`。
+
+驱动行为：
+
+- probe 时 `gpio_direction_output(ctrl_gpio, 1)`，即 GPIO0_C6 默认置高，默认发送模式；
+- `ioctl(fd, 0, 0)`：切换到接收；
+- `ioctl(fd, 0, 1)`：切换到发送；
+- `ioctl(fd, 1, &state)`：读取当前方向；
+- 没有 `.read/.write`，也没有连接 UART 的 TX 完成事件；
+- 因此现有驱动只提供**手动 GPIO 开关**，不会自动在 tty 写之前拉高、发送结束后拉低。
+
+当前板端验证到 `gpio-22 (rs485_ctl) out hi`，说明默认处于发送状态；如果直接打开 `/dev/ttyS7` 读写，不一定会切换方向。
+
+复用该驱动时，建议由网关的用户态 RS485 模块统一管理方向：
+
+```c
+int dir_fd = open("/dev/rs485_ctl", O_RDWR);
+int tty_fd = open("/dev/ttyS7", O_RDWR | O_NOCTTY);
+
+ioctl(dir_fd, 0, 0);              /* 启动后先进入接收 */
+
+/* 发送一帧时 */
+ioctl(dir_fd, 0, 1);              /* 进入发送 */
+write(tty_fd, frame, length);
+tcdrain(tty_fd);                  /* 等 UART 输出完成 */
+ioctl(dir_fd, 0, 0);              /* 切回接收 */
+```
+
+不要用固定短延时代替 `tcdrain`；最终要用逻辑分析仪/示波器或连续事务验证 DE 时序。`/dev/rs485_ctl` 当前权限为 root 0600，网关如果不用 root 运行，需要处理设备权限。
+
+实测结果（2026-12-17）：使用 `tools/rs485_test.c` 已验证“`state=1` 默认发送 → `dir 0` 切接收 → PC 发送数据板端收到 → 板端 `tx` 后切回接收，PC 收到数据”双向链路通过；`tcdrain` 之后切回接收有效。上位机 VOFA+ 在 `RawData` 数据引擎下能正常显示板端原始 ASCII；`FireWater` 是帧协议引擎，不适合直接显示这类测试字符串。该工具不是正式网关应用，后续把方向切换封装到 RS485/Modbus 管理模块中即可；RS485 bring-up 到此收尾。
+
 ### 6.3 如果确实需要写方向驱动
 
 建议接口：
@@ -747,7 +790,7 @@ ls -l /dev | grep -i 485
 - 支持功能码：至少 0x03（读保持寄存器），可选 0x04、0x06、0x10；
 - 实现超时、重试、从站异常、CRC 错误统计；
 - 可以使用 Buildroot 中的 `libmodbus`，也可以自己实现最小 RTU 帧；建议先用库验证，再决定是否替换；
-- 方向控制必须和发送时机配合；如果库内置方向控制，先确认它能否使用 GPIO0_C6，不能则接自定义回调；
+- 方向控制必须和发送时机配合；已确认 `/dev/rs485_ctl` 是手动方向开关（0=接收、1=发送），每次发送前后需要切换，发送后要 `tcdrain` 再切回接收；如果使用 libmodbus，必须封装或使用自定义回调，不能假设它自动控制 GPIO0_C6；
 - PC 侧用 USB-RS485 + Modbus Slave/pymodbus 模拟从站；
 - 测试：读保持寄存器、写寄存器、超时、从站离线、恢复、1000 次连续事务、方向切换波形（有逻辑分析仪时）。
 

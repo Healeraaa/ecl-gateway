@@ -2,13 +2,13 @@
 
 | 项目 | 内容 |
 |---|---|
-| 记录阶段 | 实施步骤 1.3 |
-| 记录时间 | 2026-12-16 约 17:00（Asia/Shanghai） |
+| 记录阶段 | 实施步骤 1.3 及后续 CAN/RS485 bring-up 记录 |
+| 记录时间 | 2026-12-16 约 17:00（Asia/Shanghai）；2026-12-17 更新 |
 | 板端 | `root@topeet`，SSH 登录，当前目录 `/mnt/nfs` |
 | 记录内容 | 内核、NFS、网络接口、串口/USB 设备 |
-| 结论 | 内核和 NFS 基础正常，CAN 接口存在但尚未配置/测试，RS485 和 EC-ECL USB 设备存在但功能尚未验证 |
+| 结论 | 内核和 NFS 基础正常；CAN 已确认收发正常；RS485 bring-up 完成（RX/TX 双向及 VOFA+ RawData 显示均通过）；EC-ECL USB 身份待确认 |
 
-> 说明：本文是阶段 0 的环境快照，不是 CAN/RS485 的功能验收记录。功能验证在后续阶段继续补充。
+> 说明：本文包含阶段 0 的环境记录和 CAN/RS485 的 bring-up 验证；正式 CAN 多帧协议、Modbus RTU/TCP 和网关验收仍在后续阶段。
 
 ---
 
@@ -20,8 +20,8 @@
 | 内核编译器 | **通过** | Linaro GCC 6.3.1 20170404 | 内核模块必须使用同一套 Linaro 6.3.1 工具链 |
 | 内核架构 | **通过** | `aarch64 GNU/Linux` | 模块编译使用 `ARCH=arm64` |
 | NFS 访问 | **通过（目录可见）** | `/mnt/nfs` 下有 `Linux_Drive_Code`、`ec_ecl` | 后续创建 `/mnt/nfs/ecl-gateway` 或项目同步目录；补查 `mount`/`df` |
-| CAN 接口 | **接口存在，尚未配置/测试** | `can0`，`<NOARP,ECHO>`，当前 `DOWN` | 阶段 1 设置 bitrate、up，并用 USB-CAN 分析仪验证 |
-| RS485 接口 | **设备存在，尚未验证** | `/dev/ttyS7` 存在 | 确认 UART7→ttyS7、检查 `rk_485_ctl` 驱动、用 USB-RS485 做原始收发 |
+| CAN 接口 | **基础设置和收发验证通过** | `can0` UP，`ERROR-ACTIVE`，实际 bitrate 498322；标准帧 TX/RX 已测试 | 后续按 ECL-CAN 协议使用标准 11 位 ID 0x600～0x6FF |
+| RS485 接口 | **bring-up 完成；RX/TX 双向已验证通过** | 现有手动方向驱动；`rs485_test` 工具；`HELLO_RS485`/`HELLO_FROM_BOARD` 双向测试通过；VOFA+ RawData 显示通过 | 后续在 Modbus RTU 主站/网关中封装方向切换逻辑 |
 | EC-ECL USB | **设备存在，身份待确认** | `/dev/ttyACM0` 存在 | 用 `dmesg` 确认设备身份；测新服务前停止原 Qt 应用，避免抢占串口 |
 | 以太网管理口 | **可用** | `eth1` UP/LOWER_UP | 当前 SSH 通过管理网访问板子 |
 | 内核模块构建 | **待验证** | 本文未执行 | 执行实施步骤 1.5 的 hello 模块 |
@@ -253,3 +253,178 @@ crw-rw---- 1 root dialout   4, 73 Dec 17 00:51 /dev/ttyS9
 - 后续每完成一个阶段，在对应文档或测试报告中追加记录，不要覆盖本文的历史信息；
 - 原 EC-ECL 工程和 STM32 固件保持不修改；
 - 当前阶段不要为了测试去改硬件自收发或修改 STM32 USB 固件。
+
+---
+
+## 9. 后续记录：CAN 设置与 RS485 联调（2026-12-17）
+
+### 9.1 CAN 设置结果
+
+执行命令：
+
+```bash
+ip link set can0 down
+ip link set can0 type can bitrate 500000
+ip link set can0 up
+ip -details -statistics link show can0
+cansend can0 123#DEADBEEF
+candump -L can0
+```
+
+关键观察：
+
+```text
+rockchip_canfd fe580000.can can0: bitrate error 0.3%
+can0: <NOARP,UP,LOWER_UP,ECHO> ... state UP
+can state ERROR-ACTIVE (berr-counter tx 0 rx 0) restart-ms 1
+bitrate 498322 sample-point 0.865
+re-started bus-errors arbit-lost error-warn error-pass bus-off
+0          0          0          0          0          0
+```
+
+`candump -L can0` 看到：
+
+```text
+(1797517652.985503) can0 00000456#1122334455667788
+(1797517656.019839) can0 00000456#1122334455667788
+(1797517656.801885) can0 00000456#1122334455667788
+```
+
+分析：
+
+- 请求 500000 bit/s，实际 498322 bit/s，误差 0.3%，属于 Rockchip CAN 时钟分频的常见结果，通常可以接受；
+- 接口 UP、`ERROR-ACTIVE`，tx/rx 错误计数为 0，bus-errors/bus-off 计数为 0，当前没有总线错误；
+- `candump` 看到 `0x456` 帧，说明板端从总线接收帧的通路是通的；
+- `cansend can0 123#DEADBEEF` 是标准 11 位 ID，而 `00000456` 使用 8 位十六进制 ID，**看起来是扩展帧**；需要确认这是 USB-CAN 分析仪发出的扩展帧，还是总线上的其他节点；
+- `cansend` 执行在 `candump` 之前，因此没抓到 `0x123` 不能说明发送失败；
+- 目前还不能确认板端 TX 是否被 PC 侧看到，下一步需要同时开抓包再发送。
+
+下一步验证：
+
+```bash
+# 终端 A：先开始抓包
+candump -L can0
+
+# 终端 B：再发送
+cansend can0 123#DEADBEEF
+ip -details -statistics link show can0
+dmesg | tail -n 20
+```
+
+检查：
+
+- PC 侧分析仪是否配置为 **标准 11 位帧**，是否过滤了扩展/标准帧；
+- 如果 PC 能看到 `0x123#DEADBEEF`，CAN TX 验证通过；
+- 如果 `can0` 的 TX errors/dropped 增加、出现 bus-off 或 error-pass，再检查终端电阻、CAN_H/CAN_L、共地和另一个节点的 ACK；
+- 后续 ECL-Gateway 协议使用 **标准 11 位 ID 0x600～0x6FF**，测试时请将 USB-CAN 分析仪切换到标准帧模式。
+
+补充（用户确认）：CAN 发送也已测试通过，CAN 基础收发验证通过。
+
+### 9.2 RS485 联调：已定位为现有驱动的手动方向切换
+
+2026-12-17 在板端只读检查到：
+
+- 内核源码：`drivers/misc/485_ctrl/rs485_ctl.c`；
+- 平台驱动：`rs485-ctl-gpio`，绑定设备 `rk-485-ctl`；
+- misc 设备：`/dev/rs485_ctl`；
+- 驱动 probe 时执行 `gpio_direction_output(ctrl_gpio, 1)`；
+- `/sys/kernel/debug/gpio` 显示：
+
+  ```text
+  gpiochip0: GPIOs 0-31, parent: platform/fdd60000.gpio, gpio0:
+   gpio-22  (                    |rs485_ctl           ) out hi
+  ```
+
+- `/dev/rs485_ctl` 权限为 `root:root 0600`，当前用 root 操作；
+- 驱动只有 `.open` 和 `.unlocked_ioctl`，没有 `.read`/`.write`，也没有与 tty 的 TX 完成事件联动。
+
+驱动接口（源码中定义）：
+
+| 常量 | 值 | 用途 |
+|---|---|---|
+| `CMD_SWITCH_STATE` | 0 | `ioctl(fd, 0, arg)`；arg=0 接收，arg=1 发送 |
+| `CMD_GET_STATE` | 1 | `ioctl(fd, 1, &state)`；读取当前方向 |
+
+**根因判断：**
+
+- 这块板默认 BOM 为软件方向控制，现有驱动在 probe 时把 GPIO0_C6 置为高，也就是**默认发送模式**；
+- 当前 GPIO 状态确实为 `out hi`，接收器处于关闭状态；
+- 如果直接向 `/dev/ttyS7` 写数据或等待 PC 发数据，而没有先通过 `/dev/rs485_ctl` 切换方向，板端就无法在接收模式下工作；
+- 该驱动只是“手动 GPIO 开关”，不会自动在 `write` 前拉高、发送完成后拉低。
+
+因此：**当前没有正常通信，优先就是方向没有切到接收/发送时序没有管理。** 这属于驱动使用方式问题，不是必须改硬件。
+
+正确的最小测试顺序：
+
+1. 先设置接收：
+
+   ```c
+   int dir_fd = open("/dev/rs485_ctl", O_RDWR);
+   ioctl(dir_fd, 0, 0);   /* 0 = receiver */
+   ```
+
+   然后用 PC 的 USB-RS485 发数据，板端从 `/dev/ttyS7` 读；如果板端能收到，说明 A/B、tty 映射、串口参数和接收路径都正常。
+
+2. 再测试发送：
+
+   ```c
+   ioctl(dir_fd, 0, 1);           /* 1 = sender */
+   write(tty_fd, frame, length);
+   tcdrain(tty_fd);               /* 等 UART 输出发送完 */
+   ioctl(dir_fd, 0, 0);           /* 切回 receiver */
+   ```
+
+   注意：不要在 `write` 后立刻切回接收，否则可能截断最后一个字节；也应该用 `tcdrain`，不要用固定短延时硬凑。若用逻辑分析仪/示波器，检查 DE 是否覆盖整个发送帧后再拉低。
+
+3. 检查串口和接线（如果设置方向后仍不通）：
+
+   - `/dev/ttyS7` 是否对应 UART7/RS485（当前查到 `fe6b0000.serial`）；
+   - PC 端 115200、8N1、无流控；
+   - A+ 对 A+、B− 对 B−；不确定时交换 A/B；
+   - 共地；必要时加 120 Ω 终端。
+
+**结论：**
+
+- 现有 `rs485_ctl` 驱动存在且已绑定，**不需要重复写一个同样的 GPIO 驱动**；
+- 新项目应用层必须管理方向，或者后续评估一个真正与 UART TX 完成事件联动的自动方向驱动；
+- 在 CAN 多帧模块和协议模拟器继续推进的同时，RS485 先按上述 ioctl 测试；暂不需要改硬件自收发。
+
+### 9.3 实测结果（2026-12-17）
+
+测试工具：
+
+- 源码：`06.ECL-Gateway/tools/rs485_test.c`；
+- 板端 NFS：`/mnt/nfs/ecl-gateway/rs485_test`；
+- 交叉编译：Buildroot GCC 10.3.0（aarch64-buildroot-linux-gnu-gcc）；
+- PC USB-RS485：COM17（FTDI USB Serial Port），115200 8N1。
+
+实测步骤和结果：
+
+1. `/mnt/nfs/ecl-gateway/rs485_test state`
+   - 结果：`rs485 direction = 1 (TX)`，与驱动 probe 默认置高一致。
+2. `/mnt/nfs/ecl-gateway/rs485_test dir 0`
+   - 结果：`rs485 direction set to 0 (RX)`。
+3. 板端执行 `rs485_test rx 5000`，PC 通过 COM17 发送 `HELLO_RS485\n`
+   - 结果：板端收到 12 字节：
+     `48 45 4C 4C 4F 5F 52 53 34 38 35 0A`
+   - 即 ASCII `HELLO_RS485\n`。
+4. 板端执行 `rs485_test tx HELLO_FROM_BOARD`
+   - 结果：PC COM17 收到 `HELLO_FROM_BOARD`，共 16 字节；
+   - 板端日志显示 `gpio set value 1 success` → `TX drained` → `gpio set value 0 success`。
+5. `dmesg` 出现：
+   `of_dma_request_slave_channel: dma-names property ... missing or empty`
+   `ttyS7 - failed to request DMA, use interrupt mode`
+   - 这是 UART DMA 未配置、改用中断模式的提示，不影响本次通信。
+6. 上位机显示确认：
+   - VOFA+ 使用 `FireWater` 时没有把 `HELLO_FROM_BOARD` 当普通 ASCII 显示；
+   - 切换为 **RawData** 数据引擎后，PC 正常收到板端发送的 `HELLO_FROM_BOARD`。
+
+结论：
+
+- 根因确认：现有方向驱动默认是 TX，之前没有切换到 RX，导致 PC→板端接收不到；
+- 使用 `/dev/rs485_ctl` 手动切换，并在发送后 `tcdrain` 再切回接收，可以正常双向通信；
+- `/dev/ttyS7`、A/B 接线、115200 8N1 参数和 USB-RS485 适配器均验证通过；
+- VOFA+ 的显示问题已定位为数据引擎选择问题，使用 RawData 后正常；
+- 不需要修改 STM32 固件，也不需要改硬件自收发；
+- 正式网关中把这段方向切换逻辑封装进 RS485/Modbus 管理模块即可。
+- **RS485 bring-up 到此收尾**；正式 Modbus RTU/TCP 集成按实施步骤第 7 阶段继续。
