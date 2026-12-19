@@ -428,3 +428,104 @@ dmesg | tail -n 20
 - 不需要修改 STM32 固件，也不需要改硬件自收发；
 - 正式网关中把这段方向切换逻辑封装进 RS485/Modbus 管理模块即可。
 - **RS485 bring-up 到此收尾**；正式 Modbus RTU/TCP 集成按实施步骤第 7 阶段继续。
+
+### 9.4 CAN 节点模拟器与真实 USB-CAN 联调（2026-12-19）
+
+测试工具：
+
+- `06.ECL-Gateway/tools/can_node_sim.py`；
+- 模拟器测试：`tests/test_can_node_sim.py`；
+- 协议测试：`tests/test_proto.py`。
+
+测试设备：
+
+- USB-CAN 分析仪：LC/艾尔赛 USB-CAN 分析仪（VID `2E3C` / PID `5750`），配套上位机 `CAN_LIN_Tool V5.0`；
+- USB-CAN 在 Windows 上枚举为 COM16（USB CDC + HID 复合设备，上位机使用 CDC 串口）；
+- USB-RS485 是 COM17，不要和 CAN 混用；
+- 板端 `can0` 波特率 500 kbit/s；
+- 模拟器串口参数 9600 8N1、无流控；使用前关闭 `CAN_LIN_Tool` 释放 COM16。
+
+从厂商 EXE 和总线抓帧确认的 LC 20 字节定长协议：
+
+```text
+byte 0        : 0x01
+bytes 1..8    : 8 字节 ID 字段；标准帧 ID 在低 4 字节（小端）
+bytes 9..10   : 帧属性；标准数据帧为 0x00 0x00
+byte 11       : DLC（ECL-CAN 为 8）
+bytes 12..19  : 8 字节 CAN 数据
+```
+
+- 发送 20 字节 `01 23 01 00 00 00 00 00 00 00 00 08 11..88`，板端 `candump` 收到 `can0 123#1122334455667788`；
+- 板端发送 `cansend can0 124#A1B2C3D4E5F60708`，COM16 返回 20 字节 `01 24 01 00 00 F9 FF FF FF 00 00 08 A1..08`；接收帧 ID 字段后 4 字节为 `F9 FF FF FF`，解析标准帧只取低 4 字节。
+- `python-can` 不能直接驱动该厂商协议，因此模拟器增加了 `--transport lc-serial`，依赖 pyserial。
+
+已验证（离线，不依赖 USB-CAN 硬件）：
+
+1. `python -m tools.can_node_sim --transport loopback --loopback-length 300`
+   - host→node 和 node→host 均完成，window=4；输出长度、SHA-256、CRC32、elapsed_ms。
+2. `--loopback-length 8211 --window 1`
+   - 多窗口和 seq 回绕通过。
+3. 丢包注入：
+   - `--drop-ack-once`：ACK 丢失后重传恢复；
+   - `--drop-cts-once`：CTS 丢失后 FIRST 重传和 CTS 重发恢复；
+   - `--drop-cont-once`：CONT 丢失后 NACK/重传恢复。
+4. 自动测试：Windows Python 3.12 和 VM Python 3.6.9 均通过 38 项（29 个协议 + 9 个模拟器）。
+5. 回归修复：重复 ACK 不应被发送方当作新进度，否则会放大窗口重传；已加入 300 字节/window4/ACK 丢失测试。
+
+真实 USB-CAN 多帧实测：
+
+1. **host→node 10 字节多帧**：
+   - 板端发送 FIRST `cansend can0 610#1000000A01020304`、CONT `cansend can0 610#200105060708090A`；
+   - PC 模拟器收到并完成 10 字节重组；
+   - 板端 `candump` 抓到模拟器发出的 CTS `611#8101040000000000` 和最终 ACK `611#8202040000000000`。
+2. **node→host 10 字节主动发送**：
+   - PC 模拟器使用 `--transport lc-serial --send-hex 0102030405060708090A`；
+   - 板端测试脚本周期性发 host CTS/ACK，模拟器发送 FIRST `611#1000000A01020304`、CONT `611#200105060708090A`，并记录 TX complete；
+   - 这里的板端 CTS/ACK 是测试用循环，不是最终 host 实现。
+
+结论：步骤 3.3 的真实 USB-CAN 多帧收发验证通过；模拟器既可作为 node 接收 host 的多帧消息，也可主动向 host 发送多帧消息。
+
+## 10. 内核模块 `/dev/ecl_can` 基础验证（2026-12-19）
+
+实现：
+
+- `kernel/ecl_can/ecl_can.c`：misc 字符设备、open/release、基础 read/write/poll/ioctl、`ifname` 模块参数；
+- `kernel/ecl_can/ecl_can_uapi.h`：`ecl_can_addr`、`ecl_can_stats` 和 `ECL_CAN_IOC_*`；
+- `tools/ecl_can_test.c`：基础接口测试程序。
+
+构建：
+
+```bash
+export KDIR=~/Linux/EC_ECL/rk356x_linux/kernel
+export CROSS_COMPILE=~/Linux/EC_ECL/rk356x_linux/prebuilts/gcc/linux-x86/aarch64/gcc-linaro-6.3.1-2017.05-x86_64_aarch64-linux-gnu/bin/aarch64-linux-gnu-
+cd ~/Linux/EC_ECL/ecl-gateway
+make -C "$KDIR" M="$PWD/kernel/ecl_can" ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" modules
+```
+
+构建结果 `vermagic: 4.19.232 SMP mod_unload aarch64`；部署到 NFS：
+
+- `/mnt/nfs/ecl-gateway/ecl_can.ko`（板上路径）
+- `/mnt/nfs/ecl-gateway/ecl_can_test`
+
+板端结果：
+
+```text
+insmod /mnt/nfs/ecl-gateway/ecl_can.ko
+[8619.218327] ecl_can: loaded, /dev/ecl_can ready (ifname=can0)
+crw-rw---- 1 root root 10, 53 /dev/ecl_can
+
+/mnt/nfs/ecl-gateway/ecl_can_test
+GET_CHANNEL default: node=0 session=0
+SET/GET_CHANNEL: node=1 session=3
+invalid SET_CHANNEL rejected with EINVAL
+GET_STATS: zeroed
+SET_TIMEOUT/SET_WINDOW/SET_RETRIES: ok
+read/write/poll basic behavior: EAGAIN/0
+PASS
+
+rmmod ecl_can
+[8619.334226] ecl_can: unloaded
+ls: cannot access '/dev/ecl_can': No such file or directory
+```
+
+结论：步骤 4.1 的字符设备、channel 分配/释放、基础 ioctl 和模块加载/卸载验证通过。

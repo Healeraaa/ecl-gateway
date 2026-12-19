@@ -1,4 +1,12 @@
-# rs485_test
+# ECL-Gateway tools
+
+本目录包含：
+
+- `rs485_test.c` / `rs485_test`：板端 RS485 bring-up 测试工具；
+- `proto.py`：ECL-CAN v0.1 纯 Python 协议参考实现；
+- `tests/test_proto.py`：协议和状态机单元测试；
+- `requirements.txt`：PC 节点模拟器的 pyserial 依赖；
+- `ecl_can_test.c`：`/dev/ecl_can` 内核模块基础接口测试。
 
 ECL-Gateway 板端 RS485 最小测试工具，用于验证：
 
@@ -88,3 +96,123 @@ file rs485_test
 - VOFA+ 的 `FireWater` 是数据帧协议引擎，适合按协议解码后绘图，不适合直接把 `HELLO_FROM_BOARD` 当 ASCII 文本观察；
 - 如果只想看 RS485 调试文本，建议使用普通串口助手（SSCOM、MobaXterm、PuTTY 等）或把测试字符串加上换行；本次已用 PowerShell 在 COM17 上验证收到 `HELLO_FROM_BOARD`，也在 VOFA+ 的 RawData 模式下确认收到；
 - 如果 VOFA+ 的 Rx/Tx 日志里只出现你发送的 `reboot loader`、`right`，先确认当前日志页是 Rx 还是 Tx、是否被适配器回显，以及数据引擎是不是 FireWater。
+
+## ECL-CAN 协议参考实现（proto.py）
+
+`tools/proto.py` 实现了 ECL-CAN v0.1 的纯 Python 参考逻辑：
+
+- `can_id(node, session, direction)`；
+- `build_first()` / `build_cont()` / `build_ctrl()`；
+- `parse_frame(can_id, data)`；
+- `HostSession` / `NodeSession` 状态机；
+- `poll(now_ms)`、`feed(frame, now_ms)`、`send_message(payload, now_ms)` 的事件驱动接口。
+
+单元测试在 `tests/test_proto.py`：
+
+```bash
+cd ~/Linux/EC_ECL/ecl-gateway
+python3 -m unittest discover -s tests -v
+```
+
+2026-12-19 的验证结果：
+
+- VM Python 3.6.9：29 个协议测试通过；
+- Windows Python 3.12：29 个协议测试通过；
+- 覆盖长度 1/4/5/6/100/300/8211/16384 字节、window 1/4、seq 回绕、CTS/ACK 丢失、NACK、超时失败、单帧 ACK 缓存、双节点/双会话并发。
+
+## PC 节点模拟器（can_node_sim.py）
+
+`tools/can_node_sim.py` 把 `NodeSession` 接到 CAN 传输：
+
+- 当前实际硬件是 **LC/艾尔赛 USB-CAN 分析仪**（VID_2E3C/PID_5750，配套 `CAN_LIN_Tool V5.0`），通过 USB CDC 虚拟串口 COM16、9600 8N1 接入；
+- `lc-serial` 后端：接收 host 的 FIRST/CONT，自动回 CTS/ACK；
+- 支持 `--send-hex` 主动发 node→host 消息；
+- 记录消息长度、SHA-256、CRC32、首帧到完成的耗时；
+- 支持 `--window`、CTS/ACK 超时和确定性丢包注入（`--drop-ack-once`、`--drop-cts-once`、`--drop-cont-once` 等）；
+- `--transport loopback` 可在没有硬件时做离线自测。
+
+`lc-serial` 需要先安装 pyserial：
+
+```bash
+python -m pip install pyserial
+```
+
+使用前先关闭 `CAN_LIN_Tool` 释放 COM16；在工具中把 CAN 总线波特率设为 500 kbit/s，并确认 Board CAN1 也是 500 kbit/s。
+
+常用命令：
+
+```bash
+# 监听 host→node（默认就是 lc-serial + COM16）
+python -m tools.can_node_sim --transport lc-serial --port COM16 --node 1 --session 0
+
+# node→host 主动发送 5 字节测试消息，1 秒后发送
+python -m tools.can_node_sim --transport lc-serial --port COM16 \
+    --send-hex 0102030405 --send-delay-ms 1000
+
+# 记录每个 CAN 帧，便于核对 CTS/ACK
+python -m tools.can_node_sim --transport lc-serial --port COM16 --log-frames
+```
+
+该分析仪的 20 字节定长协议（由厂商工具逆向确认）：
+
+```text
+byte 0        : 0x01
+bytes 1..8    : 8 字节 ID 字段；标准帧 ID 放在前 4 字节（小端），后 4 字节填 0
+bytes 9..10   : 帧属性；标准数据帧观察为 0x00 0x00
+byte 11       : DLC（ECL-CAN 固定为 8）
+bytes 12..19  : 8 字节 CAN 数据
+```
+
+接收时分析仪返回的 ID 字段后 4 字节可能为 `F9 FF FF FF`，解析标准帧时只取前 4 字节。该协议是分析仪的 UART/USB CDC 封装，不是 ECL-CAN 本身的传输层协议。
+
+其他支持 `python-can` 的适配器仍可用 `--transport python-can`：
+
+```bash
+python -m pip install python-can
+python -m tools.can_node_sim --transport python-can --interface gs_usb --channel 0 --bitrate 500000
+```
+
+离线自测：
+
+```bash
+python -m tools.can_node_sim --transport loopback --loopback-length 300
+python -m tools.can_node_sim --transport loopback --loopback-length 8211 --window 1
+python -m tools.can_node_sim --transport loopback --loopback-length 300 --drop-ack-once
+```
+
+当前已验证：
+
+- Windows Python 3.12：38 个测试通过（29 个协议 + 9 个模拟器）；
+- VM Python 3.6.9：同样通过；
+- 离线 loopback 验证了 300/8211 字节、window 1/4，以及 ACK/CTS/CONT 丢包恢复；
+- 真实 USB-CAN（COM16，500 kbit/s）已验证：
+  - host→node：10 字节多帧，node 收到并回 CTS/ACK，板端 `candump` 抓到 0x611 控制帧；
+  - node→host：`--send-hex 0102030405060708090A` 主动发送 10 字节多帧，node 完成 TX。
+
+## 内核模块基础测试（ecl_can_test.c）
+
+`tools/ecl_can_test.c` 用于步骤 4.1 的 `/dev/ecl_can` 基础接口验证：
+
+- 默认 node/session、SET/GET_CHANNEL；
+- 非法 channel 是否返回 `EINVAL`；
+- GET_STATS / RESET_STATS；
+- SET_TIMEOUT / SET_WINDOW / SET_RETRIES；
+- read/write 的 `EAGAIN` 和 poll 的基础返回。
+
+在 VM 上编译：
+
+```bash
+cd ~/Linux/EC_ECL/ecl-gateway
+BUILDROOT=~/Linux/EC_ECL/rk356x_linux/buildroot/output/rockchip_rk3568/host/bin
+"$BUILDROOT/aarch64-buildroot-linux-gnu-gcc" -Wall -I kernel/ecl_can \
+    -o /home/nfs/ecl-gateway/ecl_can_test tools/ecl_can_test.c
+```
+
+板端加载模块后运行：
+
+```bash
+insmod /mnt/nfs/ecl-gateway/ecl_can.ko
+ls -l /dev/ecl_can
+/mnt/nfs/ecl-gateway/ecl_can_test
+rmmod ecl_can
+```

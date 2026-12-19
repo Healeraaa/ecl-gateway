@@ -343,6 +343,14 @@ tools/proto.py
 
 这一步的目标是**在没有板子的情况下证明协议逻辑正确**，同时得到后续内核模块的对照实现。
 
+**当前产物（2026-12-17 已完成）**：
+
+- `tools/proto.py`：帧编解码 + HostSession/NodeSession 状态机；
+- `tests/test_proto.py`：29 个 mock-bus 单元测试；
+- 测试命令：`python3 -m unittest discover -s tests -v`；
+- 结果：VM Python 3.6.9 和本机 Python 3.12 均通过 29 项协议测试；
+- 覆盖：1/4/5/6/100/300/8211/16384 字节、window 1/4、seq 回绕、CTS/ACK 丢失、NACK、超时重传、单帧 ACK 缓存、双节点/双会话并发。
+
 ### 3.3 写 PC 节点模拟器
 
 在 `tools/can_node_sim.py` 中把 NodeSession 接到 USB-CAN：
@@ -353,6 +361,19 @@ tools/proto.py
 - 记录消息长度、CRC/哈希/耗时；
 - 支持窗口、超时、丢包注入等测试参数。
 
+**当前产物（2026-12-19）**：
+
+- `tools/can_node_sim.py`：`lc-serial`/`python-can`/loopback 传输、`NodeSession` 响应、`--send-hex` 主动发送、长度/SHA-256/CRC32/耗时记录、窗口/超时/丢包注入；
+- `tests/test_can_node_sim.py`：9 个模拟器单元测试；
+- 离线自测：300/8211 字节、window 1/4，以及 ACK/CTS/CONT 丢包恢复均通过；
+- LC USB-CAN 接入方式已确认：**LC/艾尔赛 USB-CAN 分析仪**、`CAN_LIN_Tool V5.0`、USB CDC **COM16**、**9600 8N1**、厂商 **20 字节定长协议**、CAN 500 kbit/s；
+- 真实 USB-CAN 实测：
+  - host→node：10 字节多帧，`NodeSession` 回 CTS/ACK，板端抓到 0x611 控制帧；
+  - node→host：10 字节主动发送，`NodeSession` 发 FIRST/CONT 并完成 TX；
+- 分析仪只提供厂商 EXE，没有 `python-can` 接口；模拟器新增 `--transport lc-serial`（pyserial）直接说厂商 20 字节协议；
+- `lc-serial` 依赖 pyserial：`python -m pip install -r tools/requirements.txt`；
+- Windows Python 3.12 和 VM Python 3.6.9 均通过 38 项测试（29 协议 + 9 模拟器）。
+
 如果 USB-CAN 分析仪在 Windows 上只提供厂商软件，也可以：
 
 - 先用厂商软件手动收发标准帧验证协议；
@@ -361,10 +382,10 @@ tools/proto.py
 
 **本阶段验收：**
 
-- [ ] 协议文档 v0.1 完成；
-- [ ] Python 参考实现通过长度、窗口、重传、回绕自测；
-- [ ] PC 模拟器能通过 USB-CAN 收发至少一条多帧消息；
-- [ ] 记录分析仪型号、驱动/软件和运行方式；
+- [x] 协议文档 v0.1 完成；
+- [x] Python 参考实现通过长度、窗口、重传、回绕自测；
+- [x] PC 模拟器能通过 USB-CAN 收发至少一条多帧消息；
+- [x] 记录分析仪型号、驱动/软件和运行方式；
 - [ ] 已 commit。
 
 ---
@@ -390,6 +411,15 @@ ls -l /dev/ecl_can
 rmmod ecl_can
 ```
 
+**当前产物（2026-12-19 已完成）**：
+
+- `kernel/ecl_can/ecl_can.c`：misc 字符设备 `ecl_can`、open/release 分配/释放 channel、read/write 返回 `-EAGAIN`、poll 返回 0、基础 ioctl；
+- `kernel/ecl_can/ecl_can_uapi.h`：`ecl_can_addr`、`ecl_can_stats` 和 ioctl 编号；
+- `kernel/ecl_can/Makefile`：`obj-m += ecl_can.o`；
+- `tools/ecl_can_test.c`：基础接口测试工具；
+- 模块参数：`ifname` 默认 `can0`，权限 0444；
+- 板端测试：`insmod /mnt/nfs/ecl-gateway/ecl_can.ko` 后出现 `/dev/ecl_can`（`crw-rw---- root root 10,53`）；`ecl_can_test` 验证默认 node/session、SET/GET_CHANNEL、非法 channel、GET/RESET stats、SET_TIMEOUT/SET_WINDOW/SET_RETRIES、read/write/poll 基础返回，结果 `PASS`；`rmmod ecl_can` 后 `/dev/ecl_can` 消失，dmesg 记录加载/卸载正常。
+
 ### 4.2 接入 CAN 接口和接收统计
 
 实现：
@@ -411,7 +441,7 @@ rmmod ecl_can
 
 ### 4.3 本阶段验收
 
-- [ ] `/dev/ecl_can` 存在，ioctl 可用；
+- [x] `/dev/ecl_can` 存在，ioctl 可用（4.1 已完成）；
 - [ ] CAN 回调能收到 0x600～0x6FF 范围内的节点帧；
 - [ ] 统计计数正确；
 - [ ] 接口 down/up 不崩溃；
