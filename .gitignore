@@ -3,6 +3,8 @@ build/
 *.ko
 *.mod.c
 *.mod.o
+*.cmd
+.tmp_versions/
 *.symvers
 *.order
 *.pyc
