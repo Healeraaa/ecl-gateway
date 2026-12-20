@@ -1,0 +1,5 @@
+# LC USB-CAN analyzer (CAN_LIN_Tool V5.0, COM16 over USB CDC)
+pyserial>=3.5
+
+# Optional: only for other adapters supported by python-can
+# python-can>=3.3

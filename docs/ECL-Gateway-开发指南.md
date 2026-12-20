@@ -464,6 +464,8 @@ IDLE
 7. **同一节点同一会话**：只允许一个活动消息；host 和 node 各有一个独立方向状态，建议上位层做请求/响应串行化，MVP 先保证半双工请求-响应；
 8. **广播**：v0.1 不支持广播；如需广播，后续增加特殊 node ID 或单独标志；
 9. **传输层 CRC**：v0.1 不额外加；EC-ECL 帧已有 CRC，CAN 控制器有 CRC。若后续需要传输层 CRC，必须升级协议版本并同步所有节点。
+10. **CTS 丢失**：发送方会重发 FIRST；接收方若正在重组同一消息且 `total_len` 相同，应当视为 FIRST 重传并重新发送 CTS，不丢弃已接收数据；`total_len` 不同才按忙冲突发 NACK error=4；
+11. **单帧 ACK 丢失**：接收方可缓存最近完成的单帧；缓存期内收到相同 FIRST 时重发 ACK 而不重复交付；缓存期内的相同内容新消息可能被误判为重复，应用层需要按时间戳/业务去重。
 
 ### 4.9 为什么自研，不用 ISO-TP
 
@@ -1163,6 +1165,14 @@ struct Node {
 | DEP-04 | 24 h 运行 | CPU/内存/日志稳定 |
 
 ### 11.3 关键测试用例细节
+
+**CAN 节点模拟器环境（2026-12-19 确认）**：
+
+- 实际 USB-CAN 分析仪为 LC/艾尔赛 USB-CAN 分析仪（VID `2E3C` / PID `5750`），配套 `CAN_LIN_Tool V5.0`；
+- 分析仪在 Windows 上是 COM16（USB CDC 虚拟串口，9600 8N1）；COM17 是 USB-RS485，不要混用；
+- 使用前关闭 `CAN_LIN_Tool` 释放 COM16，并确认分析仪与板端 `can0` 都为 500 kbit/s；
+- 安装 pyserial 后运行：`python -m tools.can_node_sim --transport lc-serial --port COM16 --node 1 --session 0`；
+- 厂商分析仪不使用 python-can，而是 20 字节定长串口协议；详见 `tools/README.md` 和 `hardware-check.md` 9.4。
 
 **CAN-04（8211 字节）**：
 
