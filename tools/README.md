@@ -6,7 +6,8 @@
 - `proto.py`：ECL-CAN v0.1 纯 Python 协议参考实现；
 - `tests/test_proto.py`：协议和状态机单元测试；
 - `requirements.txt`：PC 节点模拟器的 pyserial 依赖；
-- `ecl_can_test.c`：`/dev/ecl_can` 内核模块基础接口测试。
+- `ecl_can_test.c`：`/dev/ecl_can` 内核模块基础接口测试；
+- `ecl_can_stats_test.c`：`/dev/ecl_can` 接收统计测试。
 
 ECL-Gateway 板端 RS485 最小测试工具，用于验证：
 
@@ -216,3 +217,33 @@ ls -l /dev/ecl_can
 /mnt/nfs/ecl-gateway/ecl_can_test
 rmmod ecl_can
 ```
+
+## 内核模块接收统计测试（ecl_can_stats_test.c）
+
+`tools/ecl_can_stats_test.c` 用于步骤 4.2：保持 `/dev/ecl_can` 打开，设置 channel、清零统计，等待外部发送 CAN 帧后打印 `rx_frames`、`rx_messages`、`length_errors`、`dropped`。
+
+在 VM 上编译：
+
+```bash
+cd ~/Linux/EC_ECL/ecl-gateway
+BUILDROOT=~/Linux/EC_ECL/rk356x_linux/buildroot/output/rockchip_rk3568/host/bin
+"$BUILDROOT/aarch64-buildroot-linux-gnu-gcc" -Wall -I kernel/ecl_can \
+    -o /home/nfs/ecl-gateway/ecl_can_stats_test tools/ecl_can_stats_test.c
+```
+
+板端用法：
+
+```bash
+/mnt/nfs/ecl-gateway/ecl_can_stats_test <node> <session> <wait_ms> <expected_rx_frames>
+```
+
+例如等待 2.5 秒并期望收到 1 个 0x601 帧：
+
+```bash
+/mnt/nfs/ecl-gateway/ecl_can_stats_test 0 0 2500 1 > /tmp/ecl_stats.log 2>&1 &
+# 在此期间由 PC USB-CAN 分析仪发送 0x601 标准帧
+sleep 3
+cat /tmp/ecl_stats.log
+```
+
+`0x600` 是 host→node 方向，驱动会接收但不应计入 `rx_frames`。本阶段 `rx_messages` 保持 0，消息级统计在后续实现消息重组和 `read()` 时增加。

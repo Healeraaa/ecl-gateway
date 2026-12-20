@@ -502,6 +502,8 @@ cd ~/Linux/EC_ECL/ecl-gateway
 make -C "$KDIR" M="$PWD/kernel/ecl_can" ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" modules
 ```
 
+项目根目录也提供快捷目标：`make` 编译模块并复制到 `/home/nfs/ecl-gateway/ecl_can.ko`，`make clean` 清理本地产物。
+
 构建结果 `vermagic: 4.19.232 SMP mod_unload aarch64`；部署到 NFS：
 
 - `/mnt/nfs/ecl-gateway/ecl_can.ko`（板上路径）
@@ -529,3 +531,38 @@ ls: cannot access '/dev/ecl_can': No such file or directory
 ```
 
 结论：步骤 4.1 的字符设备、channel 分配/释放、基础 ioctl 和模块加载/卸载验证通过。
+
+## 11. CAN 接收与统计验证（4.2，2026-12-20）
+
+实现：
+
+- `kernel/ecl_can/ecl_can.c`：`dev_get_by_name`、`netdevice_notifier`、`can_rx_register(0x600, 0x700)`、环形接收队列、workqueue、每 channel 统计；
+- `tools/ecl_can_stats_test.c`：接收统计测试工具；
+- CAN 回调只拷贝 `can_frame` 入队，workqueue 校验 classic CAN、DLC=8、`dir=1` 并按 node/session 更新统计。
+
+PC 分析仪发帧验证（板端 `can0` UP，模块使用默认 `ifname=can0`）：
+
+```text
+# 板端启动测试，保持 /dev/ecl_can fd 打开并等待 2.5s
+/mnt/nfs/ecl-gateway/ecl_can_stats_test 0 0 2500 1 > /tmp/ecl_stats_pc.log 2>&1 &
+
+# PC 通过 USB-CAN 分析仪（COM16）发送标准帧
+0x601#1122334455667788
+0x600#1122334455667788
+
+# 板端读取结果
+node=0 session=0 wait_ms=2500
+before: rx_frames=0 rx_messages=0 length_errors=0 dropped=0
+after: rx_frames=1 rx_messages=0 length_errors=0 dropped=0
+PASS: rx_frames=1 expected=1
+```
+
+- PC 只发 0x600 时：`rx_frames=0`、`PASS: rx_frames=0 expected=0`；
+- PC 发送 DLC=2 的 0x601 帧时：`length_errors=1`，`rx_frames=0`；
+- 加载后 `/proc/net/can/rcvlist_fil` 出现一条 `can0 600 00000700 ... ecl_can` 接收项；
+- can0 down 时 dmesg 出现 `ecl_can: detached from can0`，接收项消失；can0 up 后出现 `attached to can0`，接收项恢复；
+- 模块在 can0 down 时加载：打印 `can0 is not up yet` 并等待；can0 up 后自动 attach；
+- 连续 3 次 `rmmod/insmod`、can0 down 状态卸载、`ifname=can1` 不存在时加载均正常，无 WARN/BUG/Oops；
+- 本板用 `cansend` 自己发送 0x601 时，本地回环会使 candump/驱动看到两次，故验收使用 PC 分析仪从总线外部发送，统计为 1。
+
+说明：`rx_messages` 是完整消息数，当前阶段尚未实现消息重组和 `read()`，所以保持 0；`rx_frames` 是帧级计数。

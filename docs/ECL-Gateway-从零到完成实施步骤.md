@@ -418,6 +418,7 @@ rmmod ecl_can
 - `kernel/ecl_can/Makefile`：`obj-m += ecl_can.o`；
 - `tools/ecl_can_test.c`：基础接口测试工具；
 - 模块参数：`ifname` 默认 `can0`，权限 0444；
+- 快捷构建：项目根目录 `make` 自动编译并复制到 `/home/nfs/ecl-gateway/ecl_can.ko`（板端 `/mnt/nfs/ecl-gateway/ecl_can.ko`）；`make clean` 清理编译产物；
 - 板端测试：`insmod /mnt/nfs/ecl-gateway/ecl_can.ko` 后出现 `/dev/ecl_can`（`crw-rw---- root root 10,53`）；`ecl_can_test` 验证默认 node/session、SET/GET_CHANNEL、非法 channel、GET/RESET stats、SET_TIMEOUT/SET_WINDOW/SET_RETRIES、read/write/poll 基础返回，结果 `PASS`；`rmmod ecl_can` 后 `/dev/ecl_can` 消失，dmesg 记录加载/卸载正常。
 
 ### 4.2 接入 CAN 接口和接收统计
@@ -439,12 +440,26 @@ rmmod ecl_can
 - PC 发 `0x600` host 方向帧，驱动不应误当作节点帧；
 - 反复加载/卸载，检查 `dmesg` 无残留和崩溃。
 
+**当前产物（2026-12-20 已完成）**：
+
+- `kernel/ecl_can/ecl_can.c`：`dev_get_by_name(&init_net, ifname)` 获取 CAN 设备；
+- `netdevice_notifier` 处理 `NETDEV_UP/DOWN/CHANGE/UNREGISTER`，接口 down 时注销 CAN 接收，up 时自动重新注册；
+- `can_rx_register(0x600, mask=0x700)` 注册接收过滤器；
+- CAN 回调只校验 classic CAN 长度并拷贝 `can_frame` 到 256 帧环形队列；
+- 独立 workqueue 从队列取出帧，校验 standard data frame、DLC=8、`dir=1`，按 channel 的 node/session 更新 `rx_frames`；长度错误计入 `length_errors`；只接收 0x600～0x6FF 且 dir=1 的帧；
+- 每个打开的 channel 由全局链表管理，workqueue 和 ioctl 通过 mutex 保护 channel/stats；
+- `tools/ecl_can_stats_test.c`：保持 fd 打开，设置 channel、清零统计、等待外部发帧后读取 `GET_STATS`；
+- 实测：PC USB-CAN 分析仪发 0x601 + 0x600，板端 `rx_frames=1`、`rx_messages=0`、`length_errors=0`、`dropped=0`；只发 0x600 时 `rx_frames=0`；
+- PC 发送 DLC=2 的 0x601 帧时，`length_errors=1`、`rx_frames=0`；
+- 验证：can0 down/up 时 dmesg 出现 `detached/attached`；模块在 can0 down 时加载会等待，can0 up 后自动 attach；重复卸载/加载 3 次、can0 down 时卸载、`ifname=can1` 不存在时加载均无 WARN/BUG；
+- 说明：`rx_messages` 表示完整消息数，要在后续消息重组并交付 `read()` 后递增；本步骤它保持 0，`rx_frames` 是帧级计数。
+
 ### 4.3 本阶段验收
 
 - [x] `/dev/ecl_can` 存在，ioctl 可用（4.1 已完成）；
-- [ ] CAN 回调能收到 0x600～0x6FF 范围内的节点帧；
-- [ ] 统计计数正确；
-- [ ] 接口 down/up 不崩溃；
+- [x] CAN 回调能收到 0x600～0x6FF 范围内的节点帧（4.2）；
+- [x] 统计计数正确（4.2，帧级；完整消息数待 5.3）；
+- [x] 接口 down/up 不崩溃；
 - [ ] 已 commit。
 
 > 这一阶段不要急着实现多帧状态机。先证明“字符设备 + CAN 接收 + 统计”可靠，再写协议逻辑。
