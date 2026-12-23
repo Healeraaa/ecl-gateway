@@ -532,7 +532,11 @@ ls: cannot access '/dev/ecl_can': No such file or directory
 
 结论：步骤 4.1 的字符设备、channel 分配/释放、基础 ioctl 和模块加载/卸载验证通过。
 
+> 5.2 实现 `write` 后，`ecl_can_test` 已改为只验证 read/poll；5.3 后 `read` 默认阻塞，该工具用 `O_NONBLOCK` 打开以验证空队列 `-EAGAIN`。上面输出中的 write EAGAIN 属于 4.1 阶段的历史记录。
+
 ## 11. CAN 接收与统计验证（4.2，2026-12-20）
+
+> 注意：本节 4.2 阶段使用任意 8 字节 0x601 帧验证原始接收链路。5.1 引入协议编解码后，任意数据会判为未知帧；验收请使用合法 FIRST/CONT/控制帧。
 
 实现：
 
@@ -566,3 +570,195 @@ PASS: rx_frames=1 expected=1
 - 本板用 `cansend` 自己发送 0x601 时，本地回环会使 candump/驱动看到两次，故验收使用 PC 分析仪从总线外部发送，统计为 1。
 
 说明：`rx_messages` 是完整消息数，当前阶段尚未实现消息重组和 `read()`，所以保持 0；`rx_frames` 是帧级计数。
+
+## 12. 帧编解码验证（5.1，2026-12-22）
+
+实现：
+
+- `kernel/ecl_can/ecl_can_codec.h`：
+  - `ecl_can_build_can_id` / `ecl_can_parse_can_id`；
+  - FIRST/CONT/CTS/ACK/NACK/ABORT 编解码；
+  - `ecl_can_decode_result` 区分非法 channel、非法帧、非法长度和非法序号；
+- `kernel/ecl_can/ecl_can.c`：接收 workqueue 调用解码函数并更新统计；
+- `tools/ecl_can_codec_test.c`：编解码单元测试。
+
+编解码单元测试：
+
+```text
+ok: build CAN ID
+...
+ok: build CAN ID rejects node 16
+PASS: all codec checks
+```
+
+VM 主机和 RK3568 板端均通过 31 项检查，覆盖：
+
+- CAN ID 构造/解析和越界、CAN flags；
+- FIRST/CONT 编解码、短 FIRST 补零；
+- CTS/ACK/NACK/ABORT 编解码；
+- DLC、未知帧、total_len、FIRST seq、CTS status、window、ABORT 字段等非法情况。
+
+板端真实 CAN 帧验证（PC USB-CAN 分析仪发送）：
+
+```text
+合法 FIRST + CONT + ACK（另加一个 0x600 host 帧）：
+before: rx_frames=0 rx_messages=0 length_errors=0 seq_errors=0 dropped=0
+after:  rx_frames=3 rx_messages=0 length_errors=0 seq_errors=0 dropped=0
+
+非法帧组：
+- FIRST total_len=0
+- FIRST seq=1
+- 未知类型 0x30
+- CTS status=1
+- DLC=2
+after:  rx_frames=0 rx_messages=0 length_errors=2 seq_errors=1 dropped=2
+```
+
+结论：5.1 的帧编解码和错误分类接入接收路径后验证通过。`rx_messages` 仍为 0，消息重组在 5.3 实现；完整的 CONT 期望 seq 校验也在 5.3 加入。
+
+## 13. host→node 发送验证（5.2，2026-12-22）
+
+PC 节点模拟器：
+
+```text
+python -m tools.can_node_sim --transport lc-serial --port COM16 \
+    --node 0 --session 0 --window 4 --duration-s 60 --log-frames
+```
+
+板端发送工具：
+
+```text
+/mnt/nfs/ecl-gateway/ecl_can_tx_test 0 0 <长度>
+```
+
+正常发送结果：
+
+| 长度 | tx_frames | tx_messages | 耗时 |
+|---|---:|---:|---:|
+| 1 字节 | 1 | 1 | 3 ms |
+| 4 字节 | 1 | 1 | 15 ms |
+| 5 字节 | 2 | 1 | 28 ms |
+| 10 字节 | 2 | 1 | 26 ms |
+| 100 字节 | 17 | 1 | 75 ms |
+| 8211 字节 | 1369 | 1 | 5433 ms |
+
+8211 字节时节点的 `RX complete` 也记录了对应长度，且 board 统计 `rx_frames=343`（CTS + 各窗口 ACK）。
+
+窗口流控也验证了 window=1：100 字节消息成功，`tx_frames=17`、耗时约 257 ms。
+
+丢包恢复：
+
+- `--drop-cts-once`：`write` 成功，`tx_frames=3`、`retries=1`、`cts_timeouts=1`；
+- `--drop-ack-once`：`write` 成功，`tx_frames=3`、`retries=1`、`ack_timeouts=1`；
+- `--drop-cont-once`：`write` 成功，`tx_frames=3`、`retries=1`、`ack_timeouts=1`。
+
+无节点响应：
+
+```text
+FAIL: write returned -1 errno=110 in 412 ms
+tx_messages=0 tx_frames=4 retries=3 cts_timeouts=4
+```
+
+说明：发送路径使用 CAN 核心 `alloc_can_skb()` + `can_send(skb, 0)`，不启用本地回环；接收线程处理节点控制帧并唤醒 `write`。`rx_messages` 仍为 0，5.3 实现 node→host 重组。
+
+## 14. node→host 接收验证（5.3，2026-12-23）
+
+环境：
+
+- 板端 `ecl_can` 模块 5.3，`can0` 500 kbit/s；
+- PC USB-CAN 分析仪 COM16，节点模拟器 `--node 0 --session 0 --window 4`；
+- 板端接收工具：`/mnt/nfs/ecl-gateway/ecl_can_rx_test`。
+
+PC 主动发送命令示例：
+
+```text
+python -m tools.can_node_sim --transport lc-serial --port COM16 \
+    --node 0 --session 0 --window 4 --duration-s 30 \
+    --send-length 100 --send-delay-ms 2000 --log-frames
+```
+
+板端读取：
+
+```text
+/mnt/nfs/ecl-gateway/ecl_can_rx_test 0 0 100 10000
+```
+
+完整消息验证：
+
+| 长度 | PC TX 耗时 | 板端 read CRC32 |
+|---|---:|---|
+| 1 字节 | 16 ms | `fd6d930a` |
+| 4 字节 | 16 ms | `1ace8a85` |
+| 5 字节 | 32 ms | `470b99f4` |
+| 6 字节 | 31 ms | `b6cb3598` |
+| 100 字节 | 93 ms | `391deec6` |
+| 8211 字节 | 5438 ms | `b86ba9cc` |
+| 16384 字节 | 10828 ms | `04dc1a8c` |
+
+PC 侧打印的 CRC32 与板端 `read` 打印的 CRC32 均一致；5 字节用例使用 `--send-hex 0102030405`，其余大长度使用 `--send-length` 的固定模式 payload。
+
+读语义与容错：
+
+- 100 字节、`short` 模式：第一次读取返回 `-EMSGSIZE`，消息保留，随后完整读取成功；
+- 100 字节、`nonblock` 模式：空队列读取返回 `-EAGAIN`，随后等待并读取成功；
+- 100 字节、`block` 模式：直接阻塞在 `read`，消息到达后读取成功；
+- 默认 `full` 模式通过 `poll` 等待消息；
+- window=1：100 字节 node→host 接收成功，PC 发送耗时约 265 ms；
+- 仅发送 FIRST：500 ms 后重组超时，统计为 `rx_frames=1`、`dropped=1`；
+- CONT 序号错误：`seq_errors=1`，发送正确 CONT 后恢复并完成，`rx_messages=1`；
+- FIRST 重发：只产生一条完整消息；
+- CONT 重发：重复帧不会产生重复消息，`rx_frames=4`、`rx_messages=1`。
+
+## 15. v0.1 双向收发与验收（5.4，2026-12-23）
+
+测试环境：
+
+- 板端 `ecl_can` 模块 5.3，`can0` 500 kbit/s；
+- PC 节点模拟器 `--node 0 --session 0`，COM16，pyserial 3.5；
+- 板端工具：`ecl_can_tx_test`、`ecl_can_rx_test`、`ecl_can_stats_test`、`ecl_can_test`。
+
+双向矩阵：
+
+- host→node：
+  - 1/4/5/6/100/8211/16384 字节均成功；
+  - 6 字节：`tx_frames=2`、写入耗时 34 ms；
+  - 16384 字节：`tx_frames=2731`、写入耗时约 10.8 秒，PC 节点重组完整；
+- node→host：
+  - 1/4/5/6/100/8211/16384 字节均成功；
+  - `read` 长度和 CRC32 与 PC 发送内容一致；
+  - 16384 字节耗时约 10.8 秒。
+
+window=1：
+
+- host→node 100 字节正常流程成功；
+- host→node 100 字节 `--drop-ack-once`：`tx_frames=18`、`retries=1`、`ack_timeouts=1`，写入耗时 362 ms，最终成功；
+- node→host 100 字节 window=1 成功，PC 发送耗时约 265 ms。
+
+读语义：
+
+- `read` 短 buffer 返回 `-EMSGSIZE` 且保留消息；
+- `O_NONBLOCK` 空读返回 `-EAGAIN`；
+- `poll` 在完整消息到达后返回可读；
+- 阻塞 read 在消息到达后返回。
+
+生命周期：
+
+```text
+rmmod: can't unload module 'ecl_can': Resource temporarily unavailable
+...
+read len=5 crc32=470b99f4
+[ 2392.108043] ecl_can: detached from can0
+[ 2392.134085] ecl_can: unloaded
+[ 2392.162960] ecl_can: attached to can0
+[ 2392.163037] ecl_can: loaded, /dev/ecl_can ready
+```
+
+阻塞 read 期间模块因 fd 引用无法卸载，但 `rmmod` 立即返回、不会卡死；read 完成并关闭 fd 后模块成功卸载，随后重新加载正常。
+
+重传/统计汇总：
+
+- window=4 注入 CTS/ACK/CONT 各丢失一次：均重试 1 次后成功；
+- 无节点响应：`write` 返回 `-ETIMEDOUT`，`tx_frames=4`、`retries=3`、`cts_timeouts=4`；
+- 重组超时：`rx_frames=1`、`dropped=1`；
+- CONT 乱序：`seq_errors=1`，补发正确 CONT 后恢复；
+- 4.1 基础测试、5.1 合法/非法帧统计、Python 38 项单测通过。

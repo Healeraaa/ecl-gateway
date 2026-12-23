@@ -22,11 +22,12 @@
 static void print_stats(const char *prefix, const struct ecl_can_stats *stats)
 {
     printf("%s: rx_frames=%llu rx_messages=%llu length_errors=%llu "
-           "dropped=%llu\n",
+           "seq_errors=%llu dropped=%llu\n",
            prefix,
            (unsigned long long)stats->rx_frames,
            (unsigned long long)stats->rx_messages,
            (unsigned long long)stats->length_errors,
+           (unsigned long long)stats->seq_errors,
            (unsigned long long)stats->dropped);
 }
 

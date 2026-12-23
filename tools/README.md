@@ -7,7 +7,10 @@
 - `tests/test_proto.py`：协议和状态机单元测试；
 - `requirements.txt`：PC 节点模拟器的 pyserial 依赖；
 - `ecl_can_test.c`：`/dev/ecl_can` 内核模块基础接口测试；
-- `ecl_can_stats_test.c`：`/dev/ecl_can` 接收统计测试。
+- `ecl_can_stats_test.c`：`/dev/ecl_can` 接收统计测试；
+- `ecl_can_codec_test.c`：ECL-CAN 帧编解码单元测试；
+- `ecl_can_tx_test.c`：host→node 多帧 write 发送测试；
+- `ecl_can_rx_test.c`：node→host 完整消息 read/poll 测试。
 
 ECL-Gateway 板端 RS485 最小测试工具，用于验证：
 
@@ -127,7 +130,7 @@ python3 -m unittest discover -s tests -v
 
 - 当前实际硬件是 **LC/艾尔赛 USB-CAN 分析仪**（VID_2E3C/PID_5750，配套 `CAN_LIN_Tool V5.0`），通过 USB CDC 虚拟串口 COM16、9600 8N1 接入；
 - `lc-serial` 后端：接收 host 的 FIRST/CONT，自动回 CTS/ACK；
-- 支持 `--send-hex` 主动发 node→host 消息；
+- 支持 `--send-hex` 或 `--send-length` 主动发 node→host 消息；
 - 记录消息长度、SHA-256、CRC32、首帧到完成的耗时；
 - 支持 `--window`、CTS/ACK 超时和确定性丢包注入（`--drop-ack-once`、`--drop-cts-once`、`--drop-cont-once` 等）；
 - `--transport loopback` 可在没有硬件时做离线自测。
@@ -138,7 +141,7 @@ python3 -m unittest discover -s tests -v
 python -m pip install pyserial
 ```
 
-使用前先关闭 `CAN_LIN_Tool` 释放 COM16；在工具中把 CAN 总线波特率设为 500 kbit/s，并确认 Board CAN1 也是 500 kbit/s。
+使用前先关闭 `CAN_LIN_Tool` 释放 COM16；在工具中把 CAN 总线波特率设为 500 kbit/s，并确认板端 `can0` 也是 500 kbit/s。
 
 常用命令：
 
@@ -220,7 +223,7 @@ rmmod ecl_can
 
 ## 内核模块接收统计测试（ecl_can_stats_test.c）
 
-`tools/ecl_can_stats_test.c` 用于步骤 4.2：保持 `/dev/ecl_can` 打开，设置 channel、清零统计，等待外部发送 CAN 帧后打印 `rx_frames`、`rx_messages`、`length_errors`、`dropped`。
+`tools/ecl_can_stats_test.c` 用于步骤 4.2/5.1：保持 `/dev/ecl_can` 打开，设置 channel、清零统计，等待外部发送 CAN 帧后打印 `rx_frames`、`rx_messages`、`length_errors`、`seq_errors`、`dropped`。
 
 在 VM 上编译：
 
@@ -246,4 +249,104 @@ sleep 3
 cat /tmp/ecl_stats.log
 ```
 
-`0x600` 是 host→node 方向，驱动会接收但不应计入 `rx_frames`。本阶段 `rx_messages` 保持 0，消息级统计在后续实现消息重组和 `read()` 时增加。
+`0x600` 是 host→node 方向，驱动会忽略，不计入 `rx_frames`。5.3 实现消息重组后，完整消息会递增 `rx_messages`。
+
+## 帧编解码测试（ecl_can_codec_test.c）
+
+`tools/ecl_can_codec_test.c` 直接包含 `kernel/ecl_can/ecl_can_codec.h`，不需要加载内核模块，用于验证：
+
+- CAN ID 构造/解析；
+- FIRST/CONT/CTS/ACK/NACK/ABORT 编解码；
+- 非法长度、非法序号、非法控制字段；
+- 编解码边界条件。
+
+在 VM 上用主机 GCC 直接运行：
+
+```bash
+cd ~/Linux/EC_ECL/ecl-gateway
+gcc -Wall -Wextra -I kernel/ecl_can -o /tmp/ecl_can_codec_test tools/ecl_can_codec_test.c
+/tmp/ecl_can_codec_test
+```
+
+也可以交叉编译到板端：
+
+```bash
+BUILDROOT=~/Linux/EC_ECL/rk356x_linux/buildroot/output/rockchip_rk3568/host/bin
+"$BUILDROOT/aarch64-buildroot-linux-gnu-gcc" -Wall -I kernel/ecl_can \
+    -o /home/nfs/ecl-gateway/ecl_can_codec_test tools/ecl_can_codec_test.c
+
+insmod /mnt/nfs/ecl-gateway/ecl_can.ko
+/mnt/nfs/ecl-gateway/ecl_can_codec_test
+```
+
+## host→node 发送测试（ecl_can_tx_test.c）
+
+`tools/ecl_can_tx_test.c` 用于步骤 5.2：向 `/dev/ecl_can` 写入长度为 `<length>` 的固定模式 payload，并打印 `write` 耗时、`tx_frames`、`tx_messages`、重试和超时统计。
+
+在 VM 上编译：
+
+```bash
+cd ~/Linux/EC_ECL/ecl-gateway
+BUILDROOT=~/Linux/EC_ECL/rk356x_linux/buildroot/output/rockchip_rk3568/host/bin
+"$BUILDROOT/aarch64-buildroot-linux-gnu-gcc" -Wall -I kernel/ecl_can \
+    -o /home/nfs/ecl-gateway/ecl_can_tx_test tools/ecl_can_tx_test.c
+```
+
+使用前先在 Windows 上启动 PC 节点模拟器（需要 pyserial）：
+
+```powershell
+python -m tools.can_node_sim --transport lc-serial --port COM16 ^
+    --node 0 --session 0 --window 4 --duration-s 60 --log-frames
+```
+
+然后在板端发送：
+
+```bash
+/mnt/nfs/ecl-gateway/ecl_can_tx_test 0 0 10
+```
+
+`ecl_can_tx_test` 会发送 FIRST，等待 CTS，按窗口发送 CONT，等待 ACK；成功后打印 `PASS: write returned ...` 和对应 `tx_messages/tx_frames`。可用 `--drop-cts-once`、`--drop-ack-once`、`--drop-cont-once` 验证超时重试。
+
+## node→host 接收测试（ecl_can_rx_test.c）
+
+`tools/ecl_can_rx_test.c` 用于步骤 5.3：等待一条 node→host 完整消息并调用 `read()`。
+
+在 VM 上编译：
+
+```bash
+cd ~/Linux/EC_ECL/ecl-gateway
+BUILDROOT=~/Linux/EC_ECL/rk356x_linux/buildroot/output/rockchip_rk3568/host/bin
+"$BUILDROOT/aarch64-buildroot-linux-gnu-gcc" -Wall -I kernel/ecl_can \
+    -o /home/nfs/ecl-gateway/ecl_can_rx_test tools/ecl_can_rx_test.c
+```
+
+PC 节点模拟器主动发送一条指定长度的消息：
+
+```powershell
+python -m tools.can_node_sim --transport lc-serial --port COM16 ^
+    --node 0 --session 0 --window 4 --duration-s 30 ^
+    --send-length 100 --send-delay-ms 2000 --log-frames
+```
+
+板端在消息发出前启动读取：
+
+```bash
+/mnt/nfs/ecl-gateway/ecl_can_rx_test 0 0 100 10000
+```
+
+工具用法：
+
+```text
+ecl_can_rx_test [node] [session] [expected_len] [wait_ms] [mode] [window]
+```
+
+`mode` 支持：
+
+- `full`：默认，poll 后完整读取；
+- `block`：不 poll，直接阻塞在 `read()`；
+- `short`：先用 `expected_len - 1` 字节读取，验证 `-EMSGSIZE` 后消息仍保留；
+- `nonblock`：先验证 O_NONBLOCK 空读返回 `-EAGAIN`，再等待并完整读取。
+
+可选的 `window` 参数用于先通过 ioctl 把当前 channel 窗口设为 1..8，例如最后一个参数传 `1` 可验证 window=1 的 CTS/ACK 流程。
+
+PC 模拟器发送的 `--send-length` 会生成固定模式 payload，并打印 CRC32；板端读取工具也会打印 CRC32，可据此核对内容。

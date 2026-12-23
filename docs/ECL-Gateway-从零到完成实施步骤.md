@@ -413,13 +413,13 @@ rmmod ecl_can
 
 **当前产物（2026-12-19 已完成）**：
 
-- `kernel/ecl_can/ecl_can.c`：misc 字符设备 `ecl_can`、open/release 分配/释放 channel、read/write 返回 `-EAGAIN`、poll 返回 0、基础 ioctl；
+- `kernel/ecl_can/ecl_can.c`：misc 字符设备 `ecl_can`、open/release 分配/释放 channel、4.1 阶段 read/write 返回 `-EAGAIN`、poll 返回 0、基础 ioctl（write 在 5.2 实现）；
 - `kernel/ecl_can/ecl_can_uapi.h`：`ecl_can_addr`、`ecl_can_stats` 和 ioctl 编号；
 - `kernel/ecl_can/Makefile`：`obj-m += ecl_can.o`；
 - `tools/ecl_can_test.c`：基础接口测试工具；
 - 模块参数：`ifname` 默认 `can0`，权限 0444；
 - 快捷构建：项目根目录 `make` 自动编译并复制到 `/home/nfs/ecl-gateway/ecl_can.ko`（板端 `/mnt/nfs/ecl-gateway/ecl_can.ko`）；`make clean` 清理编译产物；
-- 板端测试：`insmod /mnt/nfs/ecl-gateway/ecl_can.ko` 后出现 `/dev/ecl_can`（`crw-rw---- root root 10,53`）；`ecl_can_test` 验证默认 node/session、SET/GET_CHANNEL、非法 channel、GET/RESET stats、SET_TIMEOUT/SET_WINDOW/SET_RETRIES、read/write/poll 基础返回，结果 `PASS`；`rmmod ecl_can` 后 `/dev/ecl_can` 消失，dmesg 记录加载/卸载正常。
+- 板端测试：`insmod /mnt/nfs/ecl-gateway/ecl_can.ko` 后出现 `/dev/ecl_can`（`crw-rw---- root root 10,53`）；`ecl_can_test` 验证默认 node/session、SET/GET_CHANNEL、非法 channel、GET/RESET stats、SET_TIMEOUT/SET_WINDOW/SET_RETRIES、read/poll 基础返回，结果 `PASS`；`rmmod ecl_can` 后 `/dev/ecl_can` 消失，dmesg 记录加载/卸载正常。
 
 ### 4.2 接入 CAN 接口和接收统计
 
@@ -453,6 +453,7 @@ rmmod ecl_can
 - PC 发送 DLC=2 的 0x601 帧时，`length_errors=1`、`rx_frames=0`；
 - 验证：can0 down/up 时 dmesg 出现 `detached/attached`；模块在 can0 down 时加载会等待，can0 up 后自动 attach；重复卸载/加载 3 次、can0 down 时卸载、`ifname=can1` 不存在时加载均无 WARN/BUG；
 - 说明：`rx_messages` 表示完整消息数，要在后续消息重组并交付 `read()` 后递增；本步骤它保持 0，`rx_frames` 是帧级计数。
+- 5.1 引入协议编解码后，接收端需要收到合法 FIRST/CONT/控制帧才计入 `rx_frames`；任意 8 字节数据会被判为未知帧。
 
 ### 4.3 本阶段验收
 
@@ -480,6 +481,22 @@ rmmod ecl_can
 - 非法长度、非法 channel、seq 错误统计。
 
 可以先只做 node 0/session 0、host→node 方向，window=1，便于调试。
+
+**当前产物（2026-12-22 已完成）**：
+
+- `kernel/ecl_can/ecl_can_codec.h`：内核和用户态测试共用的纯 C 编解码接口；
+- CAN ID：`ecl_can_build_can_id()` 和 `ecl_can_parse_can_id()`，支持 16 节点×8 会话×双向，拒绝非法 ID/标志；
+- 数据帧编解码：
+  - FIRST：`0x10`、seq=0、2 字节大端 `total_len`、前 4 字节 payload；
+  - CONT：`0x20`、seq、6 字节 payload；
+- 控制帧编解码：CTS `0x81`、ACK `0x82`、NACK `0x83`、ABORT `0x84`，校验 window、status 和 ABORT 字段；
+- 解码错误分类：`BAD_CHANNEL`、`BAD_FRAME`、`BAD_LENGTH`、`BAD_SEQUENCE`；
+- workqueue 接收路径已接入解码：合法帧计 `rx_frames`；长度错误计 `length_errors`；FIRST seq 非 0 计 `seq_errors`；未知帧/非法控制帧计 `dropped`；非法 channel 计全局丢帧；
+- `tools/ecl_can_codec_test.c`：31 项编解码检查，在 VM 主机和板端均通过；
+- 板端 PC 发帧验证：
+  - 合法 FIRST + CONT + ACK，并额外发送 0x600 host 帧：`rx_frames=3`、错误计数全 0；
+  - 非法 total_len、DLC 错误、seq 错误、未知类型、非法 CTS：`rx_frames=0`、`length_errors=2`、`seq_errors=1`、`dropped=2`；
+- 说明：完整的 CONT 期望 seq 校验需要接收重组状态，将在 5.3 实现；当前 `rx_messages` 仍为 0。
 
 ### 5.2 实现 host→node 发送
 
@@ -513,6 +530,29 @@ PC 端的 NodeSession 要能：
 
 先用短消息（1/4/5 字节）验证，再逐步到 100/8211 字节。
 
+**当前产物（2026-12-22 已完成）**：
+
+- `kernel/ecl_can/ecl_can.c` 的 `write` 已实现 host→node 阻塞发送：
+  - 复制 1..16384 字节 payload；同一 channel 同时只允许一个发送，忙时返回 `-EBUSY`；
+  - 单帧消息（≤4 字节）发 FIRST 后等待 ACK；多帧发送 FIRST 后等待 CTS；
+  - 根据 CTS 携带的 window 发送 CONT 窗口，收到 ACK 后继续下一窗口；
+  - 最后一个 ACK 到达后返回写入长度，并累加 `tx_messages`；
+  - 发送过程禁止通过 ioctl 修改 channel；
+  - 发送使用 CAN 核心的 `alloc_can_skb()` + `can_send(skb, 0)`，不启用本地回环；
+  - 接收 workqueue 处理 CTS/ACK/NACK/ABORT 并通过 waitqueue 唤醒阻塞的 `write`；
+  - 发送超时会重发 FIRST 或当前窗口，最多 `max_retries` 次；
+  - 更新 `tx_frames`、`tx_messages`、`retries`、`cts_timeouts`、`ack_timeouts`、`nacks`、`can_tx_errors`；
+- 新增 `tools/ecl_can_tx_test.c`：写入确定性 payload 并打印写入耗时和发送统计；
+- 使用 PC `can_node_sim` 节点模拟器（node 0/session 0/window 4）验证：
+  - 长度 1/4/5/10/100/8211 字节均成功，节点侧记录对应完整消息；
+  - 8211 字节：board `tx_frames=1369`、`tx_messages=1`、`rx_frames=343`，耗时约 5.4 秒；
+  - window=1 的 100 字节发送也成功：`tx_frames=17`、耗时约 257 ms；
+  - `--drop-cts-once`：重试 1 次、`cts_timeouts=1` 后成功；
+  - `--drop-ack-once`：重试 1 次、`ack_timeouts=1` 后成功；
+  - `--drop-cont-once`：重试 1 次、`ack_timeouts=1` 后成功；
+  - 无节点响应：`write` 返回 `-ETIMEDOUT`（errno 110），`tx_frames=4`、`retries=3`、`cts_timeouts=4`；
+- `rx_messages` 仍为 0，node→host 消息接收与重组在 5.3 实现。
+
 ### 5.3 实现 node→host 接收
 
 目标流程：
@@ -529,6 +569,32 @@ node 发 FIRST
 
 先用 PC 模拟器发短消息；确认 `read` 能拿到正确字节，再逐步加大长度。
 
+**当前产物（2026-12-23 已完成）**：
+
+- `kernel/ecl_can/ecl_can.c` 已实现 node→host 接收：
+  - 每个 channel 保存独立的 RX 重组状态和完整消息 FIFO（最多 64 条）；
+  - 接收 workqueue 处理 FIRST/CONT，按 channel window 发送 CTS、窗口 ACK 和最终 ACK；
+  - 处理 FIRST 重发、CONT 重复帧、CONT 乱序 NACK、接收重组超时 ABORT；
+  - 非法 FIRST 长度回 ABORT LENGTH，FIRST seq 非 0 回 NACK SEQUENCE；
+  - 接收重组超时 500 ms，超时释放缓冲并累加 `dropped`；
+  - 完整消息入队后递增 `rx_messages`；`rx_frames` 继续统计所有合法节点帧；
+  - `read` 支持阻塞、`O_NONBLOCK`、`poll`；buffer 不足返回 `-EMSGSIZE` 且保留消息；
+  - `read` 等待期间释放 channel 锁；`SET_CHANNEL` 在发送、接收重组或未读消息存在时返回 `-EBUSY`；
+  - 控制帧发送失败计入 `can_tx_errors`；
+- 新增 `tools/ecl_can_rx_test.c`，支持 `full`/`block`/`short`/`nonblock` 读取模式；
+- `tools/can_node_sim.py` 增加 `--send-length`，用于主动发送大长度 node→host 消息；
+- 使用 PC 节点模拟器验证：
+  - 长度 1/4/5/6/100/8211/16384 字节均成功，板端 `read` 长度和 CRC32 与 PC 发送内容一致；
+  - 16384 字节约 10.8 秒；8211 字节约 5.4 秒；
+  - 100 字节短 buffer：先返回 `-EMSGSIZE`，随后完整读取成功；
+  - 100 字节 O_NONBLOCK：空队列返回 `-EAGAIN`，随后读取成功；
+  - 阻塞 read、poll 读取均成功；
+  - window=1 的 100 字节 node→host 接收成功，PC 发送耗时约 265 ms；
+  - 只发 FIRST：500 ms 后重组超时，`rx_frames=1`、`dropped=1`；
+  - CONT 乱序：`seq_errors=1`，随后发送正确 CONT 可恢复并完成；
+  - FIRST 重发：不会产生重复消息；
+  - CONT 重发：重复 CONT 被识别，`rx_frames=4`、`rx_messages=1`，最终只产生一条消息。
+
 ### 5.4 本阶段测试
 
 - 1、4、5、6、100 字节；
@@ -539,13 +605,28 @@ node 发 FIRST
 - 模块卸载时无等待者卡死；
 - 记录重传次数和耗时。
 
+**当前产物（2026-12-23 已完成）**：
+
+- 双向测试矩阵完成：
+  - host→node：1/4/5/6/100/8211/16384 字节，PC 节点模拟器均重组出完整消息；
+  - node→host：1/4/5/6/100/8211/16384 字节，板端 `read` 长度和 CRC32 与 PC 发送内容一致；
+  - 16384 字节 host→node 为 2731 帧、约 10.8 秒；node→host 约 10.8 秒；
+- window=1：
+  - host→node 100 字节正常流程通过；
+  - host→node 100 字节注入一次 ACK 丢失：`tx_frames=18`、`retries=1`、`ack_timeouts=1`，重试后成功；
+  - node→host 100 字节 window=1 流程通过；
+- 读语义：阻塞 `read`、`poll`、`O_NONBLOCK`、短 buffer `-EMSGSIZE` 均验证通过；
+- 生命周期：阻塞 read 期间 `rmmod ecl_can` 立即返回 “Resource temporarily unavailable”，不会卡死；消息到达且 read 退出后 `rmmod` 成功，随后 `insmod` 正常；
+- 回归：4.1 基础测试、5.1 合法/非法帧统计、Python 协议/模拟器 38 项单测通过；
+- 重传和耗时记录：5.2 的 CTS/ACK/CONT 丢包重试与超时统计、5.3 的重组超时/乱序/重复帧统计、5.4 的 window=1 ACK 丢失重试。
+
 **本阶段验收：**
 
-- [ ] host→node 多帧消息成功，PC 端重组一致；
-- [ ] node→host 多帧消息成功，`read` 返回一致；
-- [ ] window=1 下超时/ACK 流程跑通；
-- [ ] 统计正确；
-- [ ] 已 commit，建议打 tag：`v0.1-can-window1`。
+- [x] host→node 多帧消息成功，PC 端重组一致；
+- [x] node→host 多帧消息成功，`read` 返回一致；
+- [x] window=1 下超时/ACK 流程跑通；
+- [x] 统计正确；
+- [x] 已 commit，建议打 tag：`v0.1-can-window1`。
 
 ---
 

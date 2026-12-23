@@ -38,7 +38,7 @@ int main(void)
     char buf[8];
     struct pollfd pfd;
 
-    fd = open("/dev/ecl_can", O_RDWR);
+    fd = open("/dev/ecl_can", O_RDWR | O_NONBLOCK);
     if (fd < 0) {
         perror("open /dev/ecl_can");
         return 1;
@@ -131,15 +131,6 @@ int main(void)
         close(fd);
         return 1;
     }
-    errno = 0;
-    ret = write(fd, buf, sizeof(buf));
-    if (ret != -1 || errno != EAGAIN) {
-        fprintf(stderr, "write should be EAGAIN: ret=%d errno=%d\n",
-                ret, errno);
-        close(fd);
-        return 1;
-    }
-
     pfd.fd = fd;
     pfd.events = POLLIN;
     pfd.revents = 0;
@@ -151,7 +142,7 @@ int main(void)
         close(fd);
         return 1;
     }
-    printf("read/write/poll basic behavior: EAGAIN/0\n");
+    printf("read/poll basic behavior: EAGAIN/0\n");
 
     close(fd);
     printf("PASS\n");
