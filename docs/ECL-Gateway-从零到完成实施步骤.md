@@ -772,6 +772,18 @@ node 发 FIRST
 - 写一个小测试程序，喂入真实/构造的 EC-ECL 帧，确认解析出 device_id、sample_frequency_hz、timestamp_ms、values；
 - 验证 CRC、长度、帧尾错误统计。
 
+**当前产物（2026-12-27 完成）**：
+
+- `protocol/protocol_parser.cpp/.hpp`、`protocol/crc16.cpp/.hpp` 已从原工程 `02.原本工程资料/EC_ECL_RK3568_Full_QT/protocol/` 逐字节复制；
+- `protocol/README.md` 记录原工程路径、复制日期、四个文件的 SHA-256 和复用边界；原工程未修改；
+- `tests/protocol_parser_test.cpp` 使用构造的 IV/ECL 帧验证：
+  - `device_id`、`sample_frequency_hz`、`timestamp_ms`、`values`（含负 float）；
+  - 垃圾前缀、单字节分块、多个连续帧、未知设备；
+  - 最大 8211 字节帧（2048 个 float）；
+  - CRC16-CCITT-FALSE 已知向量 `"123456789"` → `0x29B1`；
+  - CRC 错误、帧尾错误、长度过短、样本数与长度不一致的错误统计及恢复；
+- `protocol/Makefile` 提供 `make -C protocol test`；普通构建和 ASan/UBSan 构建均 `PASS`。
+
 ### 7.2 实现 `ecl-usb-service`
 
 - 打开 `/dev/ttyACM0`（可配置），设置串口；
@@ -781,6 +793,18 @@ node 发 FIRST
 - 统计有效帧、CRC 错误、长度错误、断连；
 - USB 断开/重枚举自动重连。
 
+**当前产物（2026-12-27 完成）**：
+
+- 新增 C++17 独立服务 `usb-service/`：
+  - `main.cpp` 解析 `--device/--socket/--baud/--reconnect-ms/--stats-interval-ms`；
+  - `serial_device.cpp` 使用非阻塞 raw termios，默认 115200 8N1，支持 9600～921600 常用波特率；
+  - `usb_service.cpp` 复用 `ProtocolParser`，通过 Unix domain socket 发布 JSON Lines；
+- 设备不存在时服务仍创建 socket 并周期重试；`--device` 支持 `/dev/ttyACM*` 通配符，重枚举后可选到新 ttyACM；
+- 向上游客户端广播 `hello`、`ecl_frame`、`stats` 三类 JSON Lines；支持多客户端、慢客户端断开、`SIGTERM` 后删除 socket；
+- 统计包含 `valid_frames`、`iv_frames`、`ecl_frames`、`CRC`、`length_errors`、`footer_errors`、`discarded_bytes`、`disconnects`、`reconnects`、`open_failures`；
+- 新增 `tests/test_ecl_usb_service.py`，使用 `os.openpty()` 和符号链接模拟 USB 串口、拔线、重枚举、多客户端和错误统计；普通构建与 ASan/UBSan 均通过；
+- 新增 `usb-service/README.md` 说明命令行和 IPC JSON 协议；已交叉编译 aarch64 到 NFS。
+
 ### 7.3 联调
 
 - 先关掉原 EC-ECL Qt 应用，避免抢串口；
@@ -789,14 +813,27 @@ node 发 FIRST
 - 拔掉/重新插入 USB，确认服务不退出、能重连；
 - 记录串口设备名和实际波特率。
 
+**当前产物（2026-12-27 完成）**：
+
+- 真实 STM32 Virtual ComPort 已枚举为 `/dev/ttyACM0`（VID:PID `0483:5740`，序列号 `386839643130`）；
+- 原 Qt 应用未运行、未修改；串口参数记录为 `/dev/ttyACM0`、115200 8N1；
+- 仪器默认不主动流式输出，按原工程默认参数发送 `ceiod:0,2,3,1,3` / `ceiof:0.000000,0.000000,500.000000,-500.000000,30.000000,3.000000` 后开始输出；
+- 板端 `ecl-usb-service --device /dev/ttyACM0 --socket /run/ecl-gateway/usb.sock` 统计从 0 增长到 `input_bytes=37035`、`valid_frames=9`，实际收到 `device_id=1`、`sample_frequency_hz=100` 的 IV 帧；
+- 板端 rootfs 没有 Python，真实板端 Unix socket 使用 `tools/ecl_usb_client.c` 直接读取 JSON Lines；另在 Ubuntu 上用 `tools/ecl_usb_sim.py`（PTY 模拟器）运行 `tools/ecl_usb_client.py` 最小 Python 客户端，`PY_CLIENT_RC=0`，收到 `hello`、`stats` 和 4 条 `ecl_frame`；
+- 通过 USB sysfs `unbind`/`bind`（设备 `2-1`）模拟拔出/重枚举：
+  - 服务日志出现 `device hangup`、`open failed`、`reconnected to /dev/ttyACM0`；
+  - 客户端保持连接（`clients=1`），看到 `connected=false` 和 `connected=true` 的 stats；
+  - 最终 `disconnects=1`、`reconnects=1`，重连后继续收到真实 IV 帧（客户端 25 秒内共收到 5 条 `ecl_frame`）；
+- 测试完成后服务已停止，`/run/ecl-gateway/usb.sock` 已清理，`/dev/ttyACM0` 仍在。
+
 **本阶段验收：**
 
-- [ ] 新服务能读取真实仪器或模拟数据；
-- [ ] 解析字段与老程序一致；
-- [ ] USB 拔插可恢复；
-- [ ] 原 Qt 应用未修改；
-- [ ] STM32 固件未修改；
-- [ ] 已 commit，打 tag：`v0.3-usb-service`。
+- [x] 新服务能读取真实仪器或模拟数据；
+- [x] 解析字段与老程序一致；
+- [x] USB 拔插可恢复；
+- [x] 原 Qt 应用未修改；
+- [x] STM32 固件未修改；
+- [x] 已 commit，打 tag：`v0.3-usb-service`。
 
 ---
 

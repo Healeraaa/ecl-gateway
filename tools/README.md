@@ -13,6 +13,8 @@
 - `ecl_can_rx_test.c`：node→host 完整消息 read/poll 测试；
 - `can_multi_node_sim.py`：同一 USB-CAN 上的多端点并发模拟器；
 - `can_fault_node_sim.py`：首个 CTS 注入 NACK/ABORT 的故障模拟器。
+- `ecl_usb_client.py` / `ecl_usb_client.c`：最小 EC-ECL USB Unix socket 客户端；
+- `ecl_usb_sim.py`：PTY 模拟 EC-ECL USB CDC 数据的联调工具。
 
 ECL-Gateway 板端 RS485 最小测试工具，用于验证：
 
@@ -401,3 +403,25 @@ ecl_can_rx_test [node] [session] [expected_len] [wait_ms] [mode] [window]
 可选的 `window` 参数用于先通过 ioctl 把当前 channel 窗口设为 1..8，例如最后一个参数传 `1` 可验证 window=1 的 CTS/ACK 流程。
 
 PC 模拟器发送的 `--send-length` 会生成固定模式 payload，并打印 CRC32；板端读取工具也会打印 CRC32，可据此核对内容。
+
+## EC-ECL USB 服务联调工具
+
+`ecl_usb_client.py` 是最小 Python 客户端：
+
+```powershell
+python -m tools.ecl_usb_client --socket /run/ecl-gateway/usb.sock --max-lines 6 --timeout 5
+```
+
+板端 rootfs 没有 Python 时，可使用已交叉编译的 C 客户端：
+
+```bash
+/mnt/nfs/ecl-gateway/ecl-usb-client /run/ecl-gateway/usb.sock 10 5000
+```
+
+`ecl_usb_sim.py` 用于在 Ubuntu 上创建 PTY 和 `/tmp/ecl-usb-sim/ttyACM0` 符号链接，并按固定间隔发送构造的 EC-ECL 帧：
+
+```bash
+python3 tools/ecl_usb_sim.py --link /tmp/ecl-usb-sim/ttyACM0 --interval-ms 100 --duration-s 30
+```
+
+随后把服务指向 `--device '/tmp/ecl-usb-sim/ttyACM*'` 即可在不连接真实仪器时联调。

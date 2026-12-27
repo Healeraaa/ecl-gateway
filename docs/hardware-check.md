@@ -957,3 +957,199 @@ after:  ... bus_off_events=2
 - PC 侧 4 条 `TX failed` 均发生在板端 3600 秒循环已停止后的收尾 5 秒；
 - 压力期间及结束检查 dmesg 无 WARNING/BUG/Oops；
 - 本轮未执行 24h 连续压测，按项目步骤先以 1 小时缩短验证。
+
+## 20. 7.1 原 EC-ECL 解析器复用验证（2026-12-27）
+
+### 来源与哈希
+
+从原工程 `02.原本工程资料/EC_ECL_RK3568_Full_QT/protocol/` 原样复制到新仓库 `protocol/`，原工程未修改：
+
+```text
+protocol/protocol_parser.cpp  4c7a723fcdd135661e5dcf84cba68a6948e51aa1eba9de8f403e5fbdc44bb404
+protocol/protocol_parser.hpp  dd57391064a55e2cce7322f4adbd5613901595130689e605348b01fdf6043ae7
+protocol/crc16.cpp             3fd7782300366d773b0403aefb7c984798469b4fa1762cfe4959e38cafe65e26
+protocol/crc16.hpp             65425f55217effb18b2933a7c9e8ab723873d8d93f1c9a4ca1ae703e2b1265a5
+```
+
+来源、原路径和复用边界记录在 `protocol/README.md`。
+
+### 编译与运行
+
+```bash
+cd ~/Linux/EC_ECL/ecl-gateway
+make -C protocol clean test
+```
+
+输出：
+
+```text
+protocol_parser_test: PASS
+```
+
+另用 `-fsanitize=address,undefined` 编译运行，结果同为 `protocol_parser_test: PASS`。
+
+### 测试覆盖
+
+- 原工程 `protocol_test.cpp` 的 IV 构造帧（0.1/1.2/0.2/1.3）并逐字节 feed；
+- 垃圾前缀、保留跨 feed 的 `0x55` 同步字节；字段值、ECL 帧、未知设备统计；
+- 最大 8211 字节帧、2048 个 float、7 字节分块 feed；
+- CRC16-CCITT-FALSE 已知向量 `"123456789"` → `0x29B1`；
+- CRC 错误、帧尾错误、长度过短、样本数/长度不匹配的统计，以及随后有效帧的恢复。
+
+## 21. 7.2 ecl-usb-service 验证（2026-12-27）
+
+### 构建
+
+```bash
+cd ~/Linux/EC_ECL/ecl-gateway
+make -C usb-service clean all
+```
+
+Ubuntu 上生成 x86-64 `build/ecl-usb-service`；使用 RK3568 Buildroot 工具链交叉编译生成 aarch64 版本并复制到 `/home/nfs/ecl-gateway/ecl-usb-service`，板端执行 `--version` 输出：
+
+```text
+ecl-usb-service 0.3.0
+```
+
+板端当前没有枚举到 `/dev/ttyACM*`，真实仪器读取留到 7.3；7.2 用 PTY 模拟串口完成服务逻辑和重连验证。
+
+板端无设备启动验证：
+
+```bash
+timeout 2 /mnt/nfs/ecl-gateway/ecl-usb-service \
+  --device '/dev/ttyACM*' --socket /tmp/ecl-usb-test.sock \
+  --reconnect-ms 100 --stats-interval-ms 0
+```
+
+输出包含：
+
+```text
+ecl-usb-service: listening on /tmp/ecl-usb-test.sock for /dev/ttyACM* at 115200 baud
+ecl-usb-service: open device failed (1): no device matches /dev/ttyACM*
+ecl-usb-service: stopping: valid_frames=0 crc_errors=0 length_errors=0 footer_errors=0 disconnects=0
+```
+
+服务收到 `timeout` 的 SIGTERM 后退出并删除了 socket；这证明板端 aarch64 可执行文件可启动，缺失设备时不会崩溃。
+
+### 集成测试
+
+```bash
+python3 -m unittest discover -s tests -p 'test_ecl_usb_service.py' -v
+```
+
+结果：
+
+```text
+Ran 1 test ... OK
+```
+
+测试覆盖：
+
+- 设备不存在时服务仍启动，socket 可连接并收到 `hello`/`stats`（`connected=false`）；
+- 通过 `--device <tmp>/ttyACM*` + 符号链接 PTY 模拟设备出现与重枚举；
+- 有效 EC-ECL 帧转 JSON `ecl_frame`，验证 `device_id`、`sample_frequency_hz`、`timestamp_ms`、`values`；
+- 连续两帧一次写入、客户端断开后仍继续解析、两个客户端同时收到广播；
+- CRC、帧尾、长度错误的 `stats` 计数；
+- 关闭 PTY master 并移除设备路径后 `disconnects` 增加，换成新 PTY 后 `reconnects` 增加并恢复收帧；
+- `SIGTERM` 后服务正常退出并删除 socket。
+
+`ASan/UBSan` 构建下同一集成测试也通过；全部 Python 测试共 43 项通过。
+
+## 22. 7.3 真实仪器与 USB 重枚举联调（2026-12-27）
+
+### 真实设备
+
+- 设备节点：`/dev/ttyACM0`；
+- dmesg：
+
+```text
+usb 2-1: New USB device found, idVendor=0483, idProduct=5740
+usb 2-1: Product: STM32 Virtual ComPort
+cdc_acm 2-1:1.0: ttyACM0: USB ACM device
+```
+
+- 串口配置：115200 8N1，非阻塞 raw；
+- 原 EC-ECL Qt 进程：未运行（`ps | grep -E 'ec_ecl|qt'` 无输出）；
+- 没有修改原 Qt 工程或 STM32 固件。
+
+STM32 默认不主动发流，按原 Qt 工程默认配置参数发送：
+
+```bash
+printf 'ceiod:0,2,3,1,3\nceiof:0.000000,0.000000,500.000000,-500.000000,30.000000,3.000000\n' > /dev/ttyACM0
+```
+
+### 真实数据
+
+板端运行：
+
+```bash
+nohup /mnt/nfs/ecl-gateway/ecl-usb-service \
+  --device /dev/ttyACM0 --socket /run/ecl-gateway/usb.sock \
+  --stats-interval-ms 1000 > /tmp/ecl-usb-73.log 2>&1 &
+```
+
+配置后服务日志：
+
+```text
+[2026-12-28 05:13:11] ecl-usb-service: stats input_bytes=12345 valid_frames=3 iv_frames=2 ecl_frames=1 ...
+[2026-12-28 05:13:21] ecl-usb-service: stats input_bytes=24690 valid_frames=6 iv_frames=4 ecl_frames=2 ...
+[2026-12-28 05:13:31] ecl-usb-service: stats input_bytes=37035 valid_frames=9 iv_frames=6 ecl_frames=3 ...
+```
+
+真实帧字段：
+
+```text
+{"type":"ecl_frame","device_id":1,"sample_frequency_hz":100,"timestamp_ms":369430,"values":[...]}
+```
+
+板端真实 Unix socket 读取使用 `tools/ecl_usb_client.c`（rootfs 无 Python）：
+
+```bash
+/mnt/nfs/ecl-gateway/ecl-usb-client /run/ecl-gateway/usb.sock 10 5000
+```
+
+返回 `hello`、`stats` 以及真实 `ecl_frame`。
+
+### 最小 Python 客户端
+
+板端 rootfs 没有 Python，因此 Python 客户端在 Ubuntu 上使用同一套服务代码和 PTY 模拟器验证：
+
+```bash
+python3 tools/ecl_usb_sim.py --link /tmp/ecl-usb-73-sim/ttyACM0 --interval-ms 100 --duration-s 12 &
+./build/ecl-usb-service --device '/tmp/ecl-usb-73-sim/ttyACM*' \
+  --socket /tmp/ecl-usb-73-sim/usb.sock --stats-interval-ms 5000 &
+python3 tools/ecl_usb_client.py --socket /tmp/ecl-usb-73-sim/usb.sock --max-lines 6 --timeout 5
+```
+
+`PY_CLIENT_RC=0`，输出包含 `hello`、`stats` 和 4 条 `ecl_frame`（`device_id=2`、`sample_frequency_hz=1000`）。
+
+### USB 拔出与重枚举
+
+使用 sysfs 模拟，避免依赖物理插拔：
+
+```bash
+echo 2-1 > /sys/bus/usb/drivers/usb/unbind
+sleep 3
+echo 2-1 > /sys/bus/usb/drivers/usb/bind
+```
+
+服务日志：
+
+```text
+device disconnected: device hangup; retrying in 1000 ms
+open device failed (1): open(/dev/ttyACM0): No such file or directory
+...
+reconnected to /dev/ttyACM0
+```
+
+在拔出前启动的 `ecl-usb-client` 没有退出，继续收到经过服务的 stats；统计结果：
+
+```text
+"connected":false 12 次
+"connected":true  16 次
+"disconnects":1
+"reconnects":1
+5 条 ecl_frame（含重连后真实帧）
+```
+
+测试完成后已停止服务并清理 `/run/ecl-gateway/usb.sock`，`/dev/ttyACM0` 仍存在。
