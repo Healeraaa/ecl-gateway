@@ -89,6 +89,22 @@ class NodeSimulatorTests(unittest.TestCase):
         self.assertEqual(record.sha256,
                          hashlib.sha256(payload).hexdigest())
 
+    def test_node_active_send_incoming_ack_loss_recovers(self):
+        drop = DropPolicy(
+            node=1, session=0, recv_direction=proto.HOST_TO_NODE,
+            drop_incoming_ack_once=True, logger=_LOG,
+        )
+        payload = bytes((i * 11 + 5) & 0xFF for i in range(100))
+        host, sim = make_pair(
+            drop_policy=drop, active_payload=payload, active_delay_ms=0,
+        )
+        pump(host, sim, predicate=lambda: bool(sim.tx_records) and
+             bool(host.received))
+
+        self.assertEqual(host.received, [payload])
+        self.assertEqual(len(sim.tx_records), 1)
+        self.assertEqual(sim.tx_records[0].payload, payload)
+
     def test_drop_ack_once_recovers(self):
         drop = DropPolicy(
             node=1, session=0, recv_direction=proto.HOST_TO_NODE,

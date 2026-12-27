@@ -641,6 +641,23 @@ node 发 FIRST
 - 处理 NACK/ABORT；
 - 处理最终 ACK 丢失/重复交付（可按开发指南 4.8 做最近完成状态缓存，或在上层按 EC-ECL 时间戳去重）。
 
+**当前产物（2026-12-24 已完成）**：
+
+- window 1～8 已在 5.2/5.3 支持，默认 4；host 连续发送最多 window 个 CONT，等待累计 ACK，node 每收满窗口或消息结束回 ACK；
+- host 发送端 ACK 丢失时重传当前窗口；window=1 注入 ACK 丢失已验证（`tx_frames=18`、`retries=1`、`ack_timeouts=1`）；
+- host 接收端新增最近完成消息缓存（1 秒）：
+  - 单帧：缓存本帧 payload，缓存期内收到相同 FIRST 时只重发 ACK，不重复交付；
+  - 多帧：缓存 `total_frames/window`，缓存期内收到最后窗口范围内的重复 CONT 时重发最终 ACK，不重复交付；
+  - 新消息开始时清理旧缓存；`SET_CHANNEL` 时清理旧缓存；过期后按新消息处理；
+- `tools/can_node_sim.py` 增加 `--drop-incoming-ack-once`，用于模拟 host 给 node 的 ACK 丢失；
+- 实测：
+  - 10 字节多帧最终 ACK 丢失：node 重发最后窗口，host 缓存重发 ACK，node 完成耗时 140 ms，host `rx_frames=3`、`rx_messages=1`；
+  - 4 字节单帧 ACK 丢失：node 重发 FIRST，host 缓存重发 ACK，node 完成耗时 125 ms，host `rx_frames=2`、`rx_messages=1`；
+  - 100 字节正常接收：`read` 长度 100、CRC32 `391deec6`；
+  - 连续两个不同单帧消息：`rx_frames=2`、`rx_messages=2`，未被缓存错误合并；
+  - Python 协议/模拟器测试 39 项通过；
+- NACK/ABORT 处理沿用 5.2/5.3 实现（sequence NACK 在 5.3 已验证）。
+
 ### 6.2 多通道
 
 - 支持多个 channel：`node` 0～15、`session` 0～7；
@@ -648,6 +665,23 @@ node 发 FIRST
 - 通过 ioctl `SET_CHANNEL` 绑定；
 - 至少测试两个节点/两个会话并发，不串包；
 - `max_channels` 可配置，MVP 支持 8 个并发 channel。
+
+**当前产物（2026-12-25 已完成）**：
+
+- `max_channels` 模块参数：默认 8，可在 `insmod` 时配置；达到上限后 `open()` 返回 `-ENOSPC`；
+- 每个 channel 独立维护 TX/RX 状态、完成缓存、读队列和统计；
+- 显式绑定唯一性：
+  - `SET_CHANNEL` 检查其他已绑定 channel，占用相同 `(node, session)` 时返回 `-EBUSY`；
+  - 未显式绑定的默认 channel 使用 0/0；有显式 0/0 绑定时显式绑定优先，多个默认 channel 时仅最早一个参与 0/0 匹配；
+- 多节点/多会话测试：
+  - `max_channels=2`：第 3 个 fd 打开返回 “No space left on device”，前两个 channel 正常；
+  - 重复绑定 node1/session0：第二个 fd 的 `SET_CHANNEL` 返回 `Device or resource busy`；
+  - host→node 并发：node1/session0 发 100 字节、node2/session1 发 50 字节，两个 write 均成功，PC 两端分别重组出对应长度；
+  - 会话隔离：同一 node1 的 session0/session1 并发发送 40/80 字节，PC 端分别收到；
+  - 节点隔离：node1/node2 的 session0 并发发送 30/60 字节，PC 端分别收到；
+  - node→host 隔离：node1/session0 与 node2/session1 分别收到 payload `11`/`22`；同一 node1 的 session0/session1 分别收到 `33`/`44`；
+- 新增 `tools/can_multi_node_sim.py`，可在同一个 LC USB-CAN 上模拟多个 `node:session` 端点；
+- Python 协议/模拟器测试 42 项通过。
 
 ### 6.3 故障与生命周期
 
@@ -657,6 +691,29 @@ node 发 FIRST
 - 打开/关闭/卸载模块时清理 timer/workqueue/注册器；
 - 反复 load/unload；
 - 用 `kmemleak` 或 `slabinfo` 观察泄漏（如果板端支持）。
+
+**当前产物（2026-12-27 已完成）**：
+
+- `bus_off_events` 接入 CAN 设备统计：
+  - 读取 `can_priv.can_stats.bus_off` 增量，在 `NETDEV_CHANGE/UP/DOWN/UNREGISTER` 时更新当前所有 channel；
+  - attach 时记录基线，避免把绑定前的历史 bus-off 计入；
+  - 先释放 `ecl_can_netdev_lock`，再获取 `ecl_can_channels_lock` 累加，避免与发送路径的锁顺序反转；
+- CAN down/up：
+  - 已打开 channel 在 down/up 期间保留；
+  - down 时 `write` 立即返回 `-ENETDOWN`（errno 100），并记录 `can_tx_errors=1`；
+  - up 后模块自动重新 attach，发送/接收恢复正常（已验证 down/up 后收到 0x55，以及 up 后 32 字节发送成功）；
+- 接口卸载/重新注册：
+  - 通过 platform driver `rockchip_canfd` 的 unbind/bind 实测；
+  - unbind 触发 `ecl_can: detached from can0`，bind 后接口重新出现，`ip link set can0 up` 触发 `ecl_can: attached to can0`；
+  - 已打开 channel 跨重新注册存活，并成功收到 payload `0x77`；
+- 生命周期：
+  - 连续 20 次 `rmmod ecl_can` + `insmod ecl_can.ko` 全部成功；
+  - 结束时 `/dev/ecl_can` 存在，`can0` 为 UP，`dmesg` 无 WARNING/BUG/Oops/Call Trace；
+  - kmemleak 在板端不可用；`/proc/slabinfo` 可用；
+- bus-off：
+  - 尝试用 250 kbit/s 板端 + 500 kbit/s 分析仪制造总线错误，驱动进入 error-warning/error-passive，但受 `rockchip_canfd` 错误恢复路径影响未稳定进入 bus-off；
+  - 用临时测试模块向 `can_stats.bus_off` 注入 +2 并触发 NETDEV_CHANGE，channel 统计得到 `bus_off_events=2`，验证了统计链路；
+- 既有 4.1/5.1/5.4 生命周期测试继续有效；Python 协议/模拟器测试 42 项通过。
 
 ### 6.4 测试矩阵
 
@@ -673,14 +730,35 @@ node 发 FIRST
 - 反复加载/卸载；
 - 24h 压力（可以先缩短到 1h，最后再补 24h）。
 
+**当前产物（2026-12-27 测试完成）**：
+
+| 用例 | 覆盖内容 | 结果 |
+|---|---|---|
+| CAN-01 | 模块加载/卸载，20 轮循环 | 通过，`/dev/ecl_can`/`can0` 正常，dmesg 无 WARNING/BUG/Oops |
+| CAN-02 | 1/4 字节单帧双向 | 通过 |
+| CAN-03 | 5/6/7 字节 FIRST+CONT 双向 | 通过，padding 忽略、长度一致 |
+| CAN-04 | 100/300/8211/16384 字节双向 | 通过，PC 重组/板端 read 与 CRC 一致 |
+| CAN-05 | seq 回绕（8211/16384） | 通过，1369/2731 帧正确完成 |
+| CAN-06 | window=1/4 | 通过，累计 ACK 正常 |
+| CAN-07 | CTS/ACK/CONT 丢失/超时 | 通过，重试成功；无节点响应返回 `-ETIMEDOUT` |
+| CAN-08 | NACK/ABORT | 通过：NACK 重试成功；ABORT 返回 `-ECANCELED`（errno 125） |
+| CAN-09 | 多 channel 并发 | 通过，node/session 隔离，不串包 |
+| CAN-10 | CAN 接口 down/up | 通过，down 写入返回 `-ENETDOWN`，up 后恢复 |
+| CAN-11 | bus-off 统计 | 通过（注入 `can_stats.bus_off +2` 后 `bus_off_events=2`）；板端 bitrate 失配未能稳定触发硬件 bus-off |
+| CAN-12 | read 短 buffer、O_NONBLOCK、poll | 通过 |
+| CAN-13 | 阻塞 read 时 rmmod | 通过，rmmod 返回 EBUSY 不卡死；read 退出后可卸载 |
+| CAN-14 | 1 小时双向连续收发 | 通过：host→node 16484 条/0 失败，node→host 1798 条/0 失败，dmesg 无警告；24h 压测尚未执行 |
+
+详细日志与命令见 [hardware-check.md](hardware-check.md)。
+
 **本阶段验收：**
 
-- [ ] 多帧流控完整；
-- [ ] 超时/重传/错误统计正确；
-- [ ] 多 channel 不串包；
-- [ ] 接口异常后能恢复；
-- [ ] 模块卸载无残留；
-- [ ] 已打 tag：`v0.2-can`。
+- [x] 多帧流控完整；
+- [x] 超时/重传/错误统计正确；
+- [x] 多 channel 不串包；
+- [x] 接口异常后能恢复；
+- [x] 模块卸载无残留；
+- [x] 已打 tag：`v0.2-can`。
 
 ---
 

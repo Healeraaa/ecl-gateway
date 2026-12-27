@@ -762,3 +762,198 @@ read len=5 crc32=470b99f4
 - 重组超时：`rx_frames=1`、`dropped=1`；
 - CONT 乱序：`seq_errors=1`，补发正确 CONT 后恢复；
 - 4.1 基础测试、5.1 合法/非法帧统计、Python 38 项单测通过。
+
+## 16. 6.1 最终 ACK 丢失与重复交付验证（2026-12-24）
+
+环境：板端 6.1 模块、`can0` 500 kbit/s、PC 节点模拟器 COM16、pyserial 3.5。
+
+PC 端新增丢包注入：
+
+```text
+python -m tools.can_node_sim --transport lc-serial --port COM16 \
+    --node 0 --session 0 --window 4 --duration-s 15 \
+    --send-length 10 --send-delay-ms 1000 \
+    --drop-incoming-ack-once --log-frames
+```
+
+`--drop-incoming-ack-once` 会丢弃 node 侧收到的第一个 host ACK。
+
+多帧最终 ACK 丢失：
+
+- 发送 10 字节消息（FIRST + CONT1），host 最终 ACK 被丢弃；
+- node 重发 CONT1，host 完成缓存判定为最后窗口重复帧并重发最终 ACK；
+- PC 日志显示 node `TX complete: len=10 ... elapsed_ms=140`；
+- 板端统计：`rx_frames=3`、`rx_messages=1`、`seq_errors=0`、`dropped=0`。
+
+单帧最终 ACK 丢失：
+
+- 发送 4 字节单帧，host 单帧 ACK 被丢弃；
+- node 重发 FIRST，host 缓存 payload 匹配后重发 ACK；
+- PC 日志显示 node `TX complete: len=4 ... elapsed_ms=125`；
+- 板端统计：`rx_frames=2`、`rx_messages=1`、`dropped=0`。
+
+其他回归：
+
+- 100 字节正常接收：`read` 长度 100、CRC32 `391deec6`，PC/node 一致；
+- 连续发送两个不同单帧：`rx_frames=2`、`rx_messages=2`，缓存未误判；
+- Python 协议/模拟器测试 39 项通过。
+
+## 17. 6.2 多通道并发与隔离验证（2026-12-25）
+
+环境：板端 6.2 模块、`can0` 500 kbit/s、COM16、pyserial 3.5。
+
+`max_channels` 参数：
+
+```text
+insmod /mnt/nfs/ecl-gateway/ecl_can.ko max_channels=2
+```
+
+同时打开两个 channel 后，第 3 次 open 返回：
+
+```text
+open /dev/ecl_can: No space left on device
+```
+
+前两个 channel 的统计测试正常结束。
+
+重复绑定：
+
+```text
+holder: /mnt/nfs/ecl-gateway/ecl_can_stats_test 1 0 5000 0
+second: /mnt/nfs/ecl-gateway/ecl_can_rx_test 1 0 1 1000
+SET_CHANNEL: Device or resource busy
+```
+
+host→node 并发（PC 多节点模拟器：`can_multi_node_sim.py`）：
+
+| 端点 | 发送长度 | 结果 |
+|---|---:|---|
+| node1/session0 | 100 | PASS，PC 收到 len=100 |
+| node2/session1 | 50 | PASS，PC 收到 len=50 |
+| node1/session0 | 40 | PASS，PC 收到 len=40 |
+| node1/session1 | 80 | PASS，PC 收到 len=80 |
+| node1/session0 | 30 | PASS，PC 收到 len=30 |
+| node2/session0 | 60 | PASS，PC 收到 len=60 |
+
+node→host 并发（PC 原始帧发送）：
+
+| 端点 | 接收 payload | 结果 |
+|---|---|---|
+| node1/session0 | `11` | 仅该 channel 收到 |
+| node2/session1 | `22` | 仅该 channel 收到 |
+| node1/session0 | `33` | 仅该 channel 收到 |
+| node1/session1 | `44` | 仅该 channel 收到 |
+
+PC 多节点模拟器命令：
+
+```text
+python -m tools.can_multi_node_sim --endpoints 1:0,2:1 --port COM16 --duration-s 10
+```
+
+Python 协议/模拟器测试 42 项通过。
+
+## 18. 6.3 故障与生命周期验证（2026-12-27）
+
+### CAN down/up
+
+保持 `ecl_can_rx_test` 的 channel 打开，执行：
+
+```text
+ip link set can0 down
+ip link set can0 type can bitrate 500000
+ip link set can0 up
+```
+
+dmesg 出现 `ecl_can: detached from can0` 后重新 `attached to can0`；down 期间 `ecl_can_tx_test` 输出：
+
+```text
+FAIL: write returned -1 errno=100 in 0 ms
+tx_messages=0 tx_frames=0 ... can_tx_errors=1
+```
+
+up 后新打开的 channel 发送 32 字节成功，且 down/up 期间保持打开的接收 channel 仍收到后续节点帧（payload `0x55`）。
+
+### 接口卸载/重新注册
+
+```text
+echo fe580000.can > /sys/bus/platform/drivers/rockchip_canfd/unbind
+echo fe580000.can > /sys/bus/platform/drivers/rockchip_canfd/bind
+ip link set can0 type can bitrate 500000
+ip link set can0 up
+```
+
+unbind 后 dmesg 记录 `ecl_can: detached from can0`，bind 并 up 后重新 `attached to can0`；原 channel 仍可读到 payload `0x77`。
+
+### 反复加载卸载
+
+```text
+for i in 1 2 ... 20; do
+    rmmod ecl_can
+    insmod /mnt/nfs/ecl-gateway/ecl_can.ko
+done
+```
+
+20 轮全部成功，最终 `/dev/ecl_can` 存在、`can0` UP；`dmesg` 未出现 WARNING/BUG/Oops/Call Trace。
+
+### bus-off 统计
+
+- 板端 250 kbit/s、PC 分析仪 500 kbit/s 时，`can0` 进入 error-warning/error-passive，但 `rockchip_canfd` 的错误恢复行为使 bus-off 未能稳定触发；
+- 使用临时测试模块将 `can_stats.bus_off` 增加 2 并触发 `NETDEV_CHANGE`，统计文件读取结果为：
+
+```text
+before: ... bus_off_events=0
+after:  ... bus_off_events=2
+```
+
+- `kmemleak` 在板端不存在；`/proc/slabinfo` 可读；
+- Python 协议/模拟器测试 42 项通过。
+
+## 19. 6.4 测试矩阵（CAN-01～CAN-14，2026-12-27）
+
+### 长度与双向完整性
+
+- host→node：
+  - 7 字节：`tx_frames=2`，写入 19 ms，PC 重组 len=7；
+  - 300 字节：`tx_frames=51`，写入 214 ms，PC 重组 len=300；
+  - 1/4/5/6/100/8211/16384 字节的既有测试均保留；
+- node→host：
+  - 7 字节：`read` len=7、CRC32 与 PC 一致；
+  - 300 字节：`read` len=300、CRC32 与 PC 一致；
+  - 8211/16384 字节覆盖 seq 回绕（1369/2731 帧）。
+
+### NACK / ABORT
+
+使用 `tools/can_fault_node_sim.py` 将首个 CTS 替换为故障：
+
+```text
+--mode nack:  write 成功，tx_frames=18、retries=1、nacks=1
+--mode abort: write 失败，errno=125（-ECANCELED），tx_messages=0、tx_frames=1
+```
+
+### CAN-01～CAN-14 汇总
+
+| 用例 | 结论 |
+|---|---|
+| CAN-01 模块加载/卸载 | 20 轮通过，无 WARNING/BUG/Oops |
+| CAN-02 1/4 字节 | 双向通过 |
+| CAN-03 5/6/7 字节 | 双向通过 |
+| CAN-04 100/300/8211/16384 字节 | 双向通过，CRC/长度一致 |
+| CAN-05 seq 回绕 | 8211/16384 通过 |
+| CAN-06 window 1/4 | 双向通过，ACK 及重试正常 |
+| CAN-07 丢帧/超时 | CTS/ACK/CONT 丢失重试成功；无节点超时返回 `-ETIMEDOUT` |
+| CAN-08 NACK/ABORT | NACK 重试成功；ABORT 返回 `-ECANCELED` |
+| CAN-09 多 channel | node/session 隔离通过 |
+| CAN-10 down/up | 写入返回 `-ENETDOWN`，up 后恢复 |
+| CAN-11 bus-off | 注入 `can_stats.bus_off +2` 后 `bus_off_events=2`；硬件 bitrate 失配未稳定进入 bus-off |
+| CAN-12 read 语义 | 短 buffer、O_NONBLOCK、poll 通过 |
+| CAN-13 卸载等待者 | 阻塞 read 时 rmmod 返回 EBUSY，不卡死；read 退出后可卸载 |
+| CAN-14 压力 | 1 小时双向连续收发通过 |
+
+### 1 小时双向压力
+
+- 板端 channel1 循环 `ecl_can_tx_test 1 0 300`：`TX_PASS=16484`、`TX_FAIL=0`；
+- 板端 channel2 循环 `ecl_can_rx_test 2 0 300 5000`：`RX_PASS=1798`、`RX_FAIL=0`；
+- PC 模拟器统计：node1s0 RX complete 16484、node2s0 TX complete 1798；
+- PC 侧 4 条 `TX failed` 均发生在板端 3600 秒循环已停止后的收尾 5 秒；
+- 压力期间及结束检查 dmesg 无 WARNING/BUG/Oops；
+- 本轮未执行 24h 连续压测，按项目步骤先以 1 小时缩短验证。

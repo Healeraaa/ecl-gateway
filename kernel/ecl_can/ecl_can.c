@@ -35,6 +35,7 @@
 #define ECL_CAN_FILTER_CAN_MASK 0x700  // 过滤器掩码 0x700
 #define ECL_CAN_RX_MESSAGE_MAX 64  // 每个 channel 最多排队的完整消息数
 #define ECL_CAN_RX_ASSEMBLY_TIMEOUT_MS 500  // 接收重组超时时间（毫秒）
+#define ECL_CAN_RX_COMPLETED_CACHE_MS 1000  // 最近完成消息缓存时间（毫秒）
 
 enum ecl_can_tx_state  // host→node 发送状态
 {
@@ -79,10 +80,21 @@ struct ecl_can_rx_message  // 已重组的完整消息
     u8 data[];  // 变长 payload
 };
 
+struct ecl_can_rx_completed  // 最近完成消息缓存
+{
+    bool valid;  // 缓存是否有效
+    u16 total_len;  // 消息总长度
+    u16 total_frames;  // 消息总帧数
+    u8 window;  // 完成时使用的窗口
+    u8 single_payload[4];  // 单帧消息 payload
+    unsigned long expires;  // 缓存过期时间（jiffies）
+};
+
 struct ecl_can_channel
 {
     u8 node;  // 节点号
     u8 session;  // 会话号
+    bool bound;  // 是否已通过 SET_CHANNEL 显式绑定
     unsigned int window;  // 接收窗口
     unsigned int timeout_ms;  // 超时时间（毫秒）
     unsigned int max_retries;  // 最大重试次数
@@ -96,6 +108,7 @@ struct ecl_can_channel
     wait_queue_head_t read_wq;  // read 等待队列
     atomic_t rx_queued;  // 已排队消息数量（用于唤醒 read）
     struct delayed_work rx_timeout_work;  // 接收重组超时工作项
+    struct ecl_can_rx_completed completed;  // 最近完成消息缓存
     struct list_head list;  // 挂入全局链表
 };
 
@@ -119,10 +132,17 @@ static atomic64_t ecl_can_rx_dropped = ATOMIC64_INIT(0);  // 队列满丢弃总�
 static struct net_device *ecl_can_netdev;  // 当前绑定的 CAN 接口
 static bool ecl_can_rx_registered;  // 接收回调是否已注册
 static DEFINE_MUTEX(ecl_can_netdev_lock);  // 保护接口绑定状态
+static u64 ecl_can_bus_off_seen;  // 已统计的 CAN bus-off 次数（netdev_lock 保护）
 
 static char *ifname = "can0";  // 默认接口名 can0
 module_param(ifname, charp, 0444);  // 注册模块参数
 MODULE_PARM_DESC(ifname, "CAN interface name");  // 参数说明
+
+static unsigned int max_channels = 8;  // 最大并发 channel 数
+module_param(max_channels, uint, 0444);  // 注册最大 channel 参数
+MODULE_PARM_DESC(max_channels, "Maximum concurrent /dev/ecl_can channels");  // 参数说明
+
+static unsigned int ecl_can_channel_count;  // 当前打开的 channel 数
 
 static bool ecl_can_rxq_dequeue(struct can_frame *frame)  // 从环形队列取出一帧
 {
@@ -140,6 +160,65 @@ static bool ecl_can_rxq_dequeue(struct can_frame *frame)  // 从环形队列取�
     spin_unlock_irqrestore(&ecl_can_rxq.lock, flags);  // 解锁
 
     return found;  // 返回是否取到
+}
+
+static bool ecl_can_address_bound(u8 node, u8 session,
+                                  struct ecl_can_channel *self)  // 地址是否已被其他 channel 绑定
+{
+    struct ecl_can_channel *channel;  // 遍历变量
+
+    list_for_each_entry(channel, &ecl_can_channels, list)  // 遍历所有 channel
+    {
+        if (channel != self && channel->bound &&  // 其他已绑定 channel
+            channel->node == node && channel->session == session)  // 地址相同
+            return true;  // 地址占用
+    }
+
+    return false;  // 地址未占用
+}
+
+static bool ecl_can_channel_matches(struct ecl_can_channel *channel,
+                                    u8 node, u8 session)  // 判断 channel 是否接收该地址
+{
+    struct ecl_can_channel *other;  // 遍历变量
+
+    if (channel->node != node || channel->session != session)  // 地址不同
+        return false;  // 不匹配
+
+    if (channel->bound)  // 显式绑定的 channel 直接匹配
+        return true;  // 匹配
+
+    if (node != 0 || session != 0)  // 未绑定 channel 只能使用默认 0/0
+        return false;  // 不匹配
+
+    list_for_each_entry(other, &ecl_can_channels, list)  // 查找已绑定 0/0 的 channel
+    {
+        if (other->bound && other->node == 0 && other->session == 0)  // 有显式 0/0
+            return false;  // 让显式绑定优先
+    }
+
+    list_for_each_entry(other, &ecl_can_channels, list)  // 只允许最早的未绑定默认 channel
+    {
+        if (other == channel)  // 到达自己
+            break;  // 自己是第一个
+        if (!other->bound && other->node == 0 && other->session == 0)  // 前面已有未绑定默认 channel
+            return false;  // 本 channel 不参与匹配
+    }
+
+    return true;  // 默认 channel 匹配
+}
+
+static void ecl_can_add_bus_off_events(u64 count)  // 把 bus-off 事件计入所有 channel
+{
+    struct ecl_can_channel *channel;  // 遍历变量
+
+    if (!count)  // 没有新增事件
+        return;  // 直接返回
+
+    mutex_lock(&ecl_can_channels_lock);  // 锁住 channel 链表
+    list_for_each_entry(channel, &ecl_can_channels, list)  // 遍历所有 channel
+        channel->stats.bus_off_events += count;  // 累加事件次数
+    mutex_unlock(&ecl_can_channels_lock);  // 解锁
 }
 
 static u16 ecl_can_frame_count(u16 total_len)  // 计算总帧数
@@ -538,6 +617,91 @@ static bool ecl_can_rx_recent_duplicate(struct ecl_can_channel *channel,
     return false;  // 不是重复帧
 }
 
+static bool ecl_can_rx_completed_valid(struct ecl_can_channel *channel)  // 最近完成缓存是否有效
+{
+    if (!channel->completed.valid)  // 没有缓存
+        return false;  // 无效
+
+    if (time_after_eq(jiffies, channel->completed.expires))  // 缓存已过期
+    {
+        channel->completed.valid = false;  // 标记过期
+        return false;  // 无效
+    }
+
+    return true;  // 缓存有效
+}
+
+static void ecl_can_rx_completed_clear(struct ecl_can_channel *channel)  // 清空完成缓存
+{
+    memset(&channel->completed, 0, sizeof(channel->completed));  // 全部清零
+}
+
+static void ecl_can_rx_completed_set_single(struct ecl_can_channel *channel,
+                                            const struct ecl_can_decoded_frame *frame)  // 缓存单帧完成状态
+{
+    ecl_can_rx_completed_clear(channel);  // 先清空旧缓存
+    channel->completed.valid = true;  // 标记有效
+    channel->completed.total_len = frame->total_len;  // 保存长度
+    channel->completed.total_frames = 1;  // 单帧
+    channel->completed.window = (u8)channel->window;  // 保存窗口
+    memcpy(channel->completed.single_payload, frame->payload,  // 保存单帧内容
+           frame->total_len);  // 最长 4 字节
+    channel->completed.expires = jiffies +  // 计算过期时间
+        msecs_to_jiffies(ECL_CAN_RX_COMPLETED_CACHE_MS);  // 1 秒缓存
+}
+
+static void ecl_can_rx_completed_set_multi(struct ecl_can_channel *channel,
+                                           u16 total_len, u16 total_frames,
+                                           u8 window)  // 缓存多帧完成状态
+{
+    ecl_can_rx_completed_clear(channel);  // 先清空旧缓存
+    channel->completed.valid = true;  // 标记有效
+    channel->completed.total_len = total_len;  // 保存长度
+    channel->completed.total_frames = total_frames;  // 保存总帧数
+    channel->completed.window = window;  // 保存窗口
+    channel->completed.expires = jiffies +  // 计算过期时间
+        msecs_to_jiffies(ECL_CAN_RX_COMPLETED_CACHE_MS);  // 1 秒缓存
+}
+
+static bool ecl_can_rx_completed_single_matches(struct ecl_can_channel *channel,
+                                                const struct ecl_can_decoded_frame *frame)  // 判断单帧重复
+{
+    if (!ecl_can_rx_completed_valid(channel))  // 无有效缓存
+        return false;  // 不匹配
+
+    if (channel->completed.total_frames != 1 ||  // 不是单帧
+        channel->completed.total_len != frame->total_len ||  // 长度不同
+        frame->total_len > 4)  // 非法长度
+        return false;  // 不匹配
+
+    return memcmp(channel->completed.single_payload, frame->payload,  // 比较内容
+                  frame->total_len) == 0;  // 完全一致
+}
+
+static bool ecl_can_rx_completed_cont_duplicate(struct ecl_can_channel *channel,
+                                                u8 seq)  // 判断完成后的最后窗口重复 CONT
+{
+    u16 start;  // 最后窗口起始序号
+    u16 index;  // 当前帧序号
+
+    if (!ecl_can_rx_completed_valid(channel))  // 无有效缓存
+        return false;  // 不是重复
+
+    if (channel->completed.total_frames <= 1)  // 单帧没有 CONT
+        return false;  // 不匹配
+
+    start = channel->completed.total_frames > channel->completed.window ?  // 计算最后窗口起点
+            channel->completed.total_frames - channel->completed.window : 1;  // 至少从 1 开始
+
+    for (index = start; index < channel->completed.total_frames; index++)  // 检查最后窗口
+    {
+        if ((index & 0xFF) == seq)  // 8 位序号匹配
+            return true;  // 是窗口内重复帧
+    }
+
+    return false;  // 不是重复帧
+}
+
 static void ecl_can_rx_finalize(struct ecl_can_channel *channel)  // 完成一条多帧消息
 {
     u8 *payload = channel->rx.payload;  // 保存重组缓冲
@@ -571,6 +735,8 @@ static void ecl_can_rx_finalize(struct ecl_can_channel *channel)  // 完成一�
     }
 
     channel->stats.rx_messages++;  // 完整消息数加一
+    ecl_can_rx_completed_set_multi(channel, total_len,  // 缓存完成状态
+                                   total_frames, window);  // 保存长度/帧数/窗口
     ecl_can_rx_send_control(channel, ECL_CAN_TYPE_ACK,  // 回最终 ACK
                             (u8)(total_frames & 0xFF), window, 0);  // next_seq=总帧数
 }
@@ -600,6 +766,13 @@ static void ecl_can_rx_handle_first(struct ecl_can_channel *channel,
         return;  // 结束
     }
 
+    if (ecl_can_rx_completed_single_matches(channel, frame))  // 单帧 ACK 丢失后的重复 FIRST
+    {
+        ecl_can_rx_send_control(channel, ECL_CAN_TYPE_ACK, 1,  // 重发单帧 ACK
+                                channel->completed.window, 0);  // 使用完成时窗口
+        return;  // 不重复交付
+    }
+
     if (atomic_read(&channel->rx_queued) >= ECL_CAN_RX_MESSAGE_MAX)  // 读队列已满
     {
         channel->stats.dropped++;  // 记录丢弃
@@ -622,6 +795,7 @@ static void ecl_can_rx_handle_first(struct ecl_can_channel *channel,
         }
 
         channel->stats.rx_messages++;  // 完整消息数加一
+        ecl_can_rx_completed_set_single(channel, frame);  // 缓存单帧完成状态
         ecl_can_rx_send_control(channel, ECL_CAN_TYPE_ACK, 1,  // 单帧 ACK
                                 (u8)channel->window, 0);  // next_seq=1
         return;  // 结束
@@ -636,6 +810,7 @@ static void ecl_can_rx_handle_first(struct ecl_can_channel *channel,
         return;  // 结束
     }
 
+    ecl_can_rx_completed_clear(channel);  // 新多帧消息清空旧完成缓存
     memcpy(channel->rx.payload, frame->payload, 4);  // 保存 FIRST 的前 4 字节
     channel->rx.total_len = frame->total_len;  // 保存总长度
     channel->rx.total_frames = total_frames;  // 保存总帧数
@@ -657,7 +832,15 @@ static void ecl_can_rx_handle_cont(struct ecl_can_channel *channel,
     u16 take;  // 本帧可取字节数
 
     if (!channel->rx.active)  // 没有活动重组
-        return;  // 忽略
+    {
+        if (ecl_can_rx_completed_cont_duplicate(channel, frame->seq))  // 最后窗口重发
+        {
+            ecl_can_rx_send_control(channel, ECL_CAN_TYPE_ACK,  // 重发最终 ACK
+                                    (u8)(channel->completed.total_frames & 0xFF),  // next_seq
+                                    channel->completed.window, 0);  // 完成时窗口
+        }
+        return;  // 不重复交付
+    }
 
     expected = (u8)(channel->rx.next_expected & 0xFF);  // 计算期望序号
     if (frame->seq == expected)  // 序号正确
@@ -763,8 +946,8 @@ static void ecl_can_process_frame(const struct can_frame *frame)  // 校验并�
     mutex_lock(&ecl_can_channels_lock);  // 锁住 channel 链表
     list_for_each_entry(channel, &ecl_can_channels, list)  // 遍历所有 channel
     {
-        if (channel->node != decoded.node ||  // 跳过节点不匹配的 channel
-            channel->session != decoded.session)  // 跳过会话不匹配的 channel
+        if (!ecl_can_channel_matches(channel, decoded.node,  // 跳过地址不匹配的 channel
+                                     decoded.session))  // 支持默认 channel 规则
             continue;  // 继续下一个
 
         switch (result)  // 按解码结果记统计
@@ -872,6 +1055,7 @@ static int ecl_can_attach(struct net_device *dev)  // 绑定 CAN 接口并注册
 
     ecl_can_rx_registered = true;  // 标记已注册
     ecl_can_netdev = dev;  // 保存设备
+    ecl_can_bus_off_seen = ((struct can_priv *)netdev_priv(dev))->can_stats.bus_off;  // 记录当前 bus-off 基线
     pr_info("ecl_can: attached to %s\n", dev->name);  // 打印绑定成功
     return 0;  // 成功
 }
@@ -946,6 +1130,8 @@ static int ecl_can_netdev_event(struct notifier_block *nb,  // 网络设备事�
 {
     struct net_device *dev = netdev_notifier_info_to_dev(ptr);  // 获取事件设备
     struct net_device *tracked;  // 当前绑定设备
+    u64 bus_off_now;  // 当前 CAN bus-off 累计次数
+    u64 bus_off_delta = 0;  // 本次新增 bus-off 次数
 
     if (!dev || dev->type != ARPHRD_CAN)  // 忽略非 CAN 设备
         return NOTIFY_DONE;  // 继续 notifier 链
@@ -959,6 +1145,15 @@ static int ecl_can_netdev_event(struct notifier_block *nb,  // 网络设备事�
 
     mutex_lock(&ecl_can_netdev_lock);  // 锁住绑定状态
     tracked = ecl_can_netdev;  // 读取当前绑定
+    if (tracked == dev)  // 当前设备已绑定
+    {
+        bus_off_now = ((struct can_priv *)netdev_priv(dev))->can_stats.bus_off;  // 读取累计值
+        if (bus_off_now > ecl_can_bus_off_seen)  // 有新增 bus-off
+        {
+            bus_off_delta = bus_off_now - ecl_can_bus_off_seen;  // 计算增量
+            ecl_can_bus_off_seen = bus_off_now;  // 更新基线
+        }
+    }
 
     switch (event)  // 按事件处理
     {
@@ -992,6 +1187,8 @@ static int ecl_can_netdev_event(struct notifier_block *nb,  // 网络设备事�
     }
 
     mutex_unlock(&ecl_can_netdev_lock);  // 解锁绑定状态
+    if (bus_off_delta)  // 有新增 bus-off 事件
+        ecl_can_add_bus_off_events(bus_off_delta);  // 计入所有 channel
     return NOTIFY_DONE;  // 继续 notifier 链
 }
 
@@ -1033,7 +1230,15 @@ static int ecl_can_open(struct inode *inode, struct file *file)  // open 回调
 
     INIT_LIST_HEAD(&channel->list);  // 初始化链表节点
     mutex_lock(&ecl_can_channels_lock);  // 锁住链表
+    if (ecl_can_channel_count >= max_channels)  // 已达到最大并发数
+    {
+        mutex_unlock(&ecl_can_channels_lock);  // 解锁
+        file->private_data = NULL;  // 清理私有数据
+        kfree(channel);  // 释放 channel
+        return -ENOSPC;  // 返回 channel 已满
+    }
     list_add_tail(&channel->list, &ecl_can_channels);  // 加入全局链表
+    ecl_can_channel_count++;  // 打开 channel 数加一
     mutex_unlock(&ecl_can_channels_lock);  // 解锁链表
 
     return 0;  // 打开成功
@@ -1048,6 +1253,7 @@ static int ecl_can_release(struct inode *inode, struct file *file)  // release �
     {
         mutex_lock(&ecl_can_channels_lock);  // 锁住链表
         list_del(&channel->list);  // 从链表删除
+        ecl_can_channel_count--;  // 打开 channel 数减一
         channel->rx.active = false;  // 禁止超时工作再重排
         mutex_unlock(&ecl_can_channels_lock);  // 解锁
 
@@ -1281,8 +1487,16 @@ static long ecl_can_ioctl(struct file *file, unsigned int cmd,  // ioctl 回调
             mutex_unlock(&ecl_can_channels_lock);  // 解锁
             return -EBUSY;  // 返回忙
         }
+        if (ecl_can_address_bound(addr.node, addr.session,  // 同一地址只允许一个 channel
+                                  channel))  // 排除自身
+        {
+            mutex_unlock(&ecl_can_channels_lock);  // 解锁
+            return -EBUSY;  // 地址已被占用
+        }
         channel->node = addr.node;  // 保存 node
         channel->session = addr.session;  // 保存 session
+        channel->bound = true;  // 标记显式绑定
+        ecl_can_rx_completed_clear(channel);  // 换 channel 后清空旧完成缓存
         mutex_unlock(&ecl_can_channels_lock);  // 解锁
         return 0;  // 成功
 
@@ -1373,6 +1587,10 @@ static int __init ecl_can_init(void)  // 模块加载函数
     if (!ifname || !ifname[0])  // 检查 ifname
         return -EINVAL;  // 参数无效
 
+    if (!max_channels)  // 至少允许一个 channel
+        return -EINVAL;  // 参数无效
+
+    ecl_can_channel_count = 0;  // 初始化 channel 计数
     spin_lock_init(&ecl_can_rxq.lock);  // 初始化队列锁
     INIT_WORK(&ecl_can_rx_work, ecl_can_rx_work_handler);  // 初始化工作项
 

@@ -170,6 +170,7 @@ class DropPolicy(object):
     def __init__(self, node, session, recv_direction,
                  drop_ack_once=False, drop_cts_once=False, drop_cont_once=False,
                  drop_ack_every=0, drop_cts_every=0, drop_cont_every=0,
+                 drop_incoming_ack_once=False,
                  logger=None):
         self.node = node
         self.session = session
@@ -180,6 +181,7 @@ class DropPolicy(object):
         self.drop_ack_every = drop_ack_every
         self.drop_cts_every = drop_cts_every
         self.drop_cont_every = drop_cont_every
+        self.drop_incoming_ack_once = drop_incoming_ack_once
         self.log = logger or LOG
 
         self.ack_count = 0
@@ -188,6 +190,7 @@ class DropPolicy(object):
         self.ack_once_used = False
         self.cts_once_used = False
         self.cont_once_used = False
+        self.incoming_ack_once_used = False
 
     def outgoing(self, frame, now_ms):
         parsed = proto.parse_frame(frame.can_id, frame.data)
@@ -217,6 +220,19 @@ class DropPolicy(object):
 
     def incoming(self, frame, now_ms):
         parsed = proto.parse_frame(frame.can_id, frame.data)
+        if isinstance(parsed, proto.ParsedControlFrame):
+            if (parsed.node != self.node or
+                    parsed.session != self.session or
+                    parsed.direction != self.recv_direction or
+                    parsed.control != proto.ControlType.ACK):
+                return False
+
+            if self.drop_incoming_ack_once and not self.incoming_ack_once_used:
+                self.incoming_ack_once_used = True
+                self.log.warning("DROP incoming ACK at %d ms", now_ms)
+                return True
+            return False
+
         if not isinstance(parsed, proto.ParsedDataFrame):
             return False
         if parsed.is_first:
@@ -548,6 +564,7 @@ def run_lc_serial(args, logger):
         drop_ack_every=args.drop_ack_every,
         drop_cts_every=args.drop_cts_every,
         drop_cont_every=args.drop_cont_every,
+        drop_incoming_ack_once=args.drop_incoming_ack_once,
         logger=logger,
     )
     sim = NodeSimulator(
@@ -659,6 +676,7 @@ def run_loopback(args, logger):
         drop_ack_every=args.drop_ack_every,
         drop_cts_every=args.drop_cts_every,
         drop_cont_every=args.drop_cont_every,
+        drop_incoming_ack_once=args.drop_incoming_ack_once,
         logger=logger,
     )
 
@@ -803,6 +821,8 @@ def build_parser():
     parser.add_argument("--drop-ack-once", action="store_true")
     parser.add_argument("--drop-cts-once", action="store_true")
     parser.add_argument("--drop-cont-once", action="store_true")
+    parser.add_argument("--drop-incoming-ack-once", action="store_true",
+                        help="drop the first host ACK seen by a node sender")
     parser.add_argument("--drop-ack-every", type=int, default=0)
     parser.add_argument("--drop-cts-every", type=int, default=0)
     parser.add_argument("--drop-cont-every", type=int, default=0)

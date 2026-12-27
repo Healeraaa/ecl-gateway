@@ -10,7 +10,9 @@
 - `ecl_can_stats_test.c`：`/dev/ecl_can` 接收统计测试；
 - `ecl_can_codec_test.c`：ECL-CAN 帧编解码单元测试；
 - `ecl_can_tx_test.c`：host→node 多帧 write 发送测试；
-- `ecl_can_rx_test.c`：node→host 完整消息 read/poll 测试。
+- `ecl_can_rx_test.c`：node→host 完整消息 read/poll 测试；
+- `can_multi_node_sim.py`：同一 USB-CAN 上的多端点并发模拟器；
+- `can_fault_node_sim.py`：首个 CTS 注入 NACK/ABORT 的故障模拟器。
 
 ECL-Gateway 板端 RS485 最小测试工具，用于验证：
 
@@ -133,6 +135,7 @@ python3 -m unittest discover -s tests -v
 - 支持 `--send-hex` 或 `--send-length` 主动发 node→host 消息；
 - 记录消息长度、SHA-256、CRC32、首帧到完成的耗时；
 - 支持 `--window`、CTS/ACK 超时和确定性丢包注入（`--drop-ack-once`、`--drop-cts-once`、`--drop-cont-once` 等）；
+- 支持 `--drop-incoming-ack-once`，模拟 node 侧丢失 host 的 ACK，用于验证最终 ACK 丢失/完成缓存；
 - `--transport loopback` 可在没有硬件时做离线自测。
 
 `lc-serial` 需要先安装 pyserial：
@@ -186,12 +189,60 @@ python -m tools.can_node_sim --transport loopback --loopback-length 300 --drop-a
 
 当前已验证：
 
-- Windows Python 3.12：38 个测试通过（29 个协议 + 9 个模拟器）；
+- Windows Python 3.12：42 个测试通过；
 - VM Python 3.6.9：同样通过；
 - 离线 loopback 验证了 300/8211 字节、window 1/4，以及 ACK/CTS/CONT 丢包恢复；
 - 真实 USB-CAN（COM16，500 kbit/s）已验证：
   - host→node：10 字节多帧，node 收到并回 CTS/ACK，板端 `candump` 抓到 0x611 控制帧；
   - node→host：`--send-hex 0102030405060708090A` 主动发送 10 字节多帧，node 完成 TX。
+
+### 多通道节点模拟器（can_multi_node_sim.py）
+
+`tools/can_multi_node_sim.py` 在同一个 COM 口上创建多个 `node:session` 端点，用于多通道并发测试：
+
+```powershell
+python -m tools.can_multi_node_sim --endpoints 1:0,2:1 ^
+    --port COM16 --duration-s 15 --log-frames
+```
+
+板端可同时启动两个 channel 写入：
+
+```bash
+/mnt/nfs/ecl-gateway/ecl_can_tx_test 1 0 100 > /tmp/tx1.log 2>&1 &
+/mnt/nfs/ecl-gateway/ecl_can_tx_test 2 1 50 > /tmp/tx2.log 2>&1 &
+```
+
+周期发送（压力测试）示例：
+
+```powershell
+python -m tools.can_multi_node_sim --endpoints 1:0,2:0 ^
+    --port COM16 --duration-s 3600 ^
+    --send-endpoint 2:0 --send-length 300 --send-interval-ms 2000
+```
+
+此时 1:0 作为 host→node 被动响应端点，2:0 每 2 秒主动发送一条 node→host 消息；板端可同时用 `ecl_can_tx_test 1 0 300` 循环发送、用 `ecl_can_rx_test 2 0 300 5000` 循环接收。
+
+### 故障注入节点模拟器（can_fault_node_sim.py）
+
+`tools/can_fault_node_sim.py` 把 node 发出的第一个 CTS 替换为 NACK 或 ABORT：
+
+```powershell
+# 可重试 NACK，host 应重发 FIRST 并最终成功
+python -m tools.can_fault_node_sim --mode nack --node 1 --session 0
+
+# ABORT，host write 应返回 -ECANCELED
+python -m tools.can_fault_node_sim --mode abort --node 1 --session 0
+```
+
+配合板端 `ecl_can_tx_test 1 0 100` 可验证 `nacks`、`retries` 统计和错误返回码。
+
+模块参数 `max_channels` 默认 8；加载时可改为：
+
+```bash
+insmod /mnt/nfs/ecl-gateway/ecl_can.ko max_channels=2
+```
+
+同一 `(node, session)` 只能显式绑定一个 channel，重复 `SET_CHANNEL` 返回 `-EBUSY`。
 
 ## 内核模块基础测试（ecl_can_test.c）
 
@@ -223,7 +274,7 @@ rmmod ecl_can
 
 ## 内核模块接收统计测试（ecl_can_stats_test.c）
 
-`tools/ecl_can_stats_test.c` 用于步骤 4.2/5.1：保持 `/dev/ecl_can` 打开，设置 channel、清零统计，等待外部发送 CAN 帧后打印 `rx_frames`、`rx_messages`、`length_errors`、`seq_errors`、`dropped`。
+`tools/ecl_can_stats_test.c` 用于步骤 4.2/5.1/6.3：保持 `/dev/ecl_can` 打开，设置 channel、清零统计，等待外部发送 CAN 帧后打印 `rx_frames`、`rx_messages`、`length_errors`、`seq_errors`、`dropped`、`bus_off_events`。
 
 在 VM 上编译：
 
